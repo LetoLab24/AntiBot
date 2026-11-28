@@ -9,7 +9,10 @@ if (!class_exists('AbGate', false)) {
 
 final class AbGate
 {
-    const VERSION = '0.3.0';
+    const VERSION = '0.4.0';
+    // Открытый ключ подписи релизов (с 0.4.0). Закрытый — только у авторов AntiBot, не у сервера защиты: обновление
+    // приходит с GitHub, а не от сервера, и ставится, только если подпись и хэши файлов сошлись.
+    const RELEASE_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7S3++kD6odv9rgjA/lgw\n/Z0rDOqcRxmuy1d7DVwOCnwVT150bDZJTrxCZFxJ2QyVHsGGxcRKhNuAAfzqTSm2\nHnjD0j63M5/YSLIBNuxi192oIWxiOZz1o6RfzqtqMIbcGMBc7CoHrdZT0Xo45QE6\ne6qFLV70MOza3wYebVC3x2PZ2kPDvVkvoysAnX/EjJo3AC0AePpoD6rLgN6zTxRB\nuYT0V4ndyMImn3kFkzfHqx2iF/UyKAhzz2XlSAgi7Ng9QsuxSfv9BJ5gSf7F/6Lt\nvYTy1ClLmhtXVMgdSBSlTnhBmaLBR6bGR3JKVhjU3RKP3z0VV+QLnoHKroiQcvNL\nWcuA2oxWz38bjBEyEG6O7+74mi46r3y5RVGWshxufyvSMhYYz7qXsponeihpLz65\nW07Z12arXr7pKNzWz4Ky1mZD3w0xgVk7yLyI3G7gmoCIzbxDauPx5tS9P1+BrFFz\nVLibqUcpk+XVHFsJELsFAS9y/JPh3ZlkZii9G8ccI/KVAgMBAAE=\n-----END PUBLIC KEY-----\n";
     const GROUPS = array('bans', 'nets', 'names', 'seo', 'patterns');
 
     public static $cfg = array();
@@ -18,6 +21,9 @@ final class AbGate
     public static $ref = '';
     public static $al = '';         // Accept-Language (с 0.3.0)
     public static $whyLang = '';    // запрос закрыла связка по языку — на странице отказа совет про VPN
+    public static $fetcher = null;  // тесты: function ($url) → строка или null вместо сети
+    public static $releasePub = null;  // тесты: другой открытый ключ релизов
+    public static $gateDir = null;  // тесты: папка, в которую ставится обновление (по умолчанию — папка gate.php)
     public static $why = '';
     public static $tags = array();
     public static $uri = '/';
@@ -66,6 +72,9 @@ final class AbGate
             'shared' => array('bans' => 'on', 'nets' => 'on', 'names' => 'on', 'seo' => 'on', 'patterns' => 'on'),
             'rules_file' => '',
             'status_key' => '',
+            // обновление (с 0.4.0): раз в сутки проверять новую версию; ставится только по кнопке или sync.php update
+            'update_check' => true,
+            'update_repo' => 'https://raw.githubusercontent.com/LetoLab24/AntiBot/',
         );
     }
 
@@ -1202,6 +1211,7 @@ final class AbGate
             if (self::$cfg['hub_url'] !== '') {
                 $res = self::sync($now);
             }
+            self::checkUpdate($now, false);
         } catch (\Throwable $e) {
             self::state(array('error' => 'sync: ' . $e->getMessage()));
         }
@@ -1435,6 +1445,7 @@ final class AbGate
             'offers' => $m['offer'] ? array_slice($m['items'], 0, 500) : array(),
             'server_ips' => array_values((array)self::$cfg['server_ips']),
             'error' => isset($st['error']) ? $st['error'] : '', 'time' => $now,
+            'update' => self::updateInfo(),
         ));
         $out = self::post(rtrim(self::$cfg['hub_url'], '/') . '/v1/checkin', $body);
         if ($out === null) {
@@ -1670,6 +1681,251 @@ final class AbGate
 
     // ------------------------------------------------------------------ страница состояния: /?abg=s&k=КЛЮЧ
 
+    // ------------------------------------------------------------------ обновление (с 0.4.0)
+
+    const UPDATE_FILES = 'gate.php,mark.js,sync.php,data.htaccess';
+
+    public static function updateFiles()
+    {
+        return explode(',', self::UPDATE_FILES);
+    }
+
+    public static function gateDir()
+    {
+        return self::$gateDir !== null ? (string)self::$gateDir : __DIR__;
+    }
+
+    public static function updateFile()
+    {
+        return self::$cfg['data_dir'] . '/update.php';
+    }
+
+    // GET с GitHub: без переадресаций (адрес — только наш репозиторий), 15 с. → строка или null
+    public static function fetch($url)
+    {
+        if (self::$fetcher !== null) {
+            return call_user_func(self::$fetcher, $url);
+        }
+        $ua = 'AntiBot-gate/' . self::VERSION;
+        if (function_exists('curl_init')) {
+            $ch = curl_init($url);
+            curl_setopt_array($ch, array(CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_CONNECTTIMEOUT => 5,
+                CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => $ua));
+            $out = curl_exec($ch);
+            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            return ($out !== false && $code === 200) ? $out : null;
+        }
+        $ctx = stream_context_create(array('http' => array('timeout' => 15, 'header' => 'User-Agent: ' . $ua,
+            'ignore_errors' => true, 'follow_location' => 0)));
+        $out = @file_get_contents($url, false, $ctx);
+        if ($out === false || !isset($http_response_header[0]) || strpos($http_response_header[0], ' 200') === false) {
+            return null;
+        }
+        return $out;
+    }
+
+    public static function verifyRelease($payload, $sigB64)
+    {
+        if (!function_exists('openssl_verify')) {
+            return false;
+        }
+        $sig = base64_decode(trim((string)$sigB64), true);
+        if ($sig === false || $sig === '') {
+            return false;
+        }
+        $pub = self::$releasePub !== null ? self::$releasePub : self::RELEASE_PUB;
+        return openssl_verify((string)$payload, $sig, $pub, OPENSSL_ALGO_SHA256) === 1;
+    }
+
+    // Описание последнего релиза — gate/LATEST.json и подпись gate/LATEST.sig в ветке main. → массив или null ($err)
+    public static function latestRelease(&$err)
+    {
+        $err = '';
+        $base = rtrim((string)self::$cfg['update_repo'], '/') . '/main/gate/';
+        $raw = self::fetch($base . 'LATEST.json');
+        $sig = self::fetch($base . 'LATEST.sig');
+        if ($raw === null || $sig === null) {
+            $err = 'нет ответа ' . parse_url($base, PHP_URL_HOST);
+            return null;
+        }
+        if (!self::verifyRelease($raw, $sig)) {
+            $err = function_exists('openssl_verify') ? 'подпись описания релиза не сошлась' : 'нет openssl — проверить подпись нечем';
+            return null;
+        }
+        $m = json_decode($raw, true);
+        if (!is_array($m) || !isset($m['version'], $m['tag'], $m['files']) || !is_array($m['files'])
+            || !preg_match('~^\d{1,3}\.\d{1,3}\.\d{1,3}$~', (string)$m['version'])
+            || (string)$m['tag'] !== 'gate-v' . $m['version']) {
+            $err = 'описание релиза неполное';
+            return null;
+        }
+        $want = self::updateFiles();
+        foreach ($m['files'] as $f => $sha) {
+            if (!in_array((string)$f, $want, true) || !is_string($sha) || !preg_match('~^[0-9a-f]{64}$~', $sha)) {
+                $err = 'в описании релиза лишний файл: ' . substr((string)$f, 0, 40);
+                return null;
+            }
+        }
+        foreach ($want as $f) {
+            if (!isset($m['files'][$f])) {
+                $err = 'в описании релиза нет файла ' . $f;
+                return null;
+            }
+        }
+        $m['notes'] = isset($m['notes']) ? substr((string)$m['notes'], 0, 2000) : '';
+        $m['date'] = isset($m['date']) ? substr((string)$m['date'], 0, 20) : '';
+        return $m;
+    }
+
+    // Раз в сутки (после связи с хабом): есть ли новая версия. Ничего не ставит.
+    public static function checkUpdate($now, $force)
+    {
+        if (!$force && !self::$cfg['update_check']) {
+            return;
+        }
+        $u = (array)self::readPhp(self::updateFile());
+        if (!$force && isset($u['checked']) && $now - (int)$u['checked'] < 86400) {
+            return;
+        }
+        $err = '';
+        $m = self::latestRelease($err);
+        $u['checked'] = $now;
+        $u['error'] = $m ? '' : $err;
+        if ($m) {
+            $u['latest'] = $m['version'];
+            $u['date'] = $m['date'];
+            $u['notes'] = $m['notes'];
+        }
+        self::writePhp(self::updateFile(), $u);
+    }
+
+    // Для страницы состояния и сервера защиты: последняя известная версия, ошибка проверки, последняя установка
+    public static function updateInfo()
+    {
+        $u = (array)self::readPhp(self::updateFile());
+        $out = array();
+        foreach (array('checked', 'latest', 'date', 'error', 'installed', 'from', 'install_error') as $k) {
+            if (isset($u[$k])) {
+                $out[$k] = is_int($u[$k]) ? $u[$k] : substr((string)$u[$k], 0, 200);
+            }
+        }
+        $out['available'] = !empty($u['latest']) && version_compare((string)$u['latest'], self::VERSION, '>');
+        return $out;
+    }
+
+    // Поставить новую версию: скачать файлы по метке релиза, сверить хэши с подписанным описанием, сохранить прежние
+    // файлы в data/backup/<версия>/, заменить. Ошибка на любом шаге — ничего не меняется. → '' или текст ошибки
+    public static function doUpdate($now)
+    {
+        $err = '';
+        $m = self::latestRelease($err);
+        if (!$m) {
+            return self::updateResult($now, $err);
+        }
+        if (!version_compare($m['version'], self::VERSION, '>')) {
+            return self::updateResult($now, 'стоит последняя версия ' . self::VERSION);
+        }
+        $dir = self::gateDir();
+        $src = rtrim((string)self::$cfg['update_repo'], '/') . '/' . $m['tag'] . '/gate/';
+        $new = array();
+        foreach ($m['files'] as $f => $sha) {
+            $raw = self::fetch($src . $f);
+            if ($raw === null) {
+                return self::updateResult($now, 'не скачался ' . $f);
+            }
+            if (!hash_equals($sha, hash('sha256', $raw))) {
+                return self::updateResult($now, 'хэш не сошёлся: ' . $f);
+            }
+            $new[$f] = $raw;
+        }
+        foreach (array('gate.php', 'sync.php') as $f) {
+            if (strncmp($new[$f], '<?php', 5) !== 0) {
+                return self::updateResult($now, 'не PHP: ' . $f);
+            }
+        }
+        foreach ($new as $f => $raw) {
+            $p = $dir . '/' . $f;
+            if (file_exists($p) ? !is_writable($p) : !is_writable($dir)) {
+                return self::updateResult($now, 'нет прав на запись: ' . $f . ' — обновите вручную (README-gate.md, «Обновление»)');
+            }
+        }
+        $bk = self::$cfg['data_dir'] . '/backup/' . self::VERSION;
+        if (!is_dir($bk) && !@mkdir($bk, 0750, true)) {
+            return self::updateResult($now, 'не создалась папка копии');
+        }
+        foreach ($new as $f => $raw) {
+            if (is_file($dir . '/' . $f) && !@copy($dir . '/' . $f, $bk . '/' . $f)) {
+                return self::updateResult($now, 'не сохранилась копия ' . $f);
+            }
+        }
+        foreach ($new as $f => $raw) {
+            if (@file_put_contents($dir . '/' . $f . '.new', $raw) !== strlen($raw)) {
+                foreach ($new as $g => $x) {
+                    @unlink($dir . '/' . $g . '.new');
+                }
+                return self::updateResult($now, 'не записался ' . $f);
+            }
+        }
+        $done = array();
+        foreach ($new as $f => $raw) {
+            if (!@rename($dir . '/' . $f . '.new', $dir . '/' . $f)) {
+                foreach ($done as $g) {
+                    @copy($bk . '/' . $g, $dir . '/' . $g);
+                }
+                foreach ($new as $g => $x) {
+                    @unlink($dir . '/' . $g . '.new');
+                }
+                return self::updateResult($now, 'не заменился ' . $f . ' — прежняя версия на месте');
+            }
+            $done[] = $f;
+            if (function_exists('opcache_invalidate')) {
+                @opcache_invalidate($dir . '/' . $f, true);
+            }
+        }
+        $u = (array)self::readPhp(self::updateFile());
+        $u['installed'] = $m['version'];
+        $u['from'] = self::VERSION;
+        $u['installed_at'] = $now;
+        $u['install_error'] = '';
+        self::writePhp(self::updateFile(), $u);
+        return '';
+    }
+
+    private static function updateResult($now, $err)
+    {
+        $u = (array)self::readPhp(self::updateFile());
+        $u['install_error'] = $err;
+        $u['install_try'] = $now;
+        self::writePhp(self::updateFile(), $u);
+        return $err;
+    }
+
+    // Вернуть версию, которая стояла до обновления (data/backup/<версия>/). → '' или текст ошибки
+    public static function rollback()
+    {
+        $u = (array)self::readPhp(self::updateFile());
+        $from = isset($u['from']) ? (string)$u['from'] : '';
+        $bk = self::$cfg['data_dir'] . '/backup/' . $from;
+        if ($from === '' || !preg_match('~^\d+\.\d+\.\d+$~', $from) || !is_file($bk . '/gate.php')) {
+            return 'копии прежней версии нет';
+        }
+        $dir = self::gateDir();
+        foreach (self::updateFiles() as $f) {
+            if (is_file($bk . '/' . $f) && !@copy($bk . '/' . $f, $dir . '/' . $f)) {
+                return 'не вернулся ' . $f;
+            }
+            if (function_exists('opcache_invalidate')) {
+                @opcache_invalidate($dir . '/' . $f, true);
+            }
+        }
+        $u['installed'] = $from;
+        $u['from'] = '';
+        $u['rolled_back'] = time();
+        self::writePhp(self::updateFile(), $u);
+        return '';
+    }
+
     public static function serveStatus($key)
     {
         $want = (string)self::$cfg['status_key'];
@@ -1687,11 +1943,24 @@ final class AbGate
             header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'");
             header('Referrer-Policy: no-referrer');
         }
-        echo self::statusHtml(time());
+        $msg = '';
+        if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['abg_do'])) {
+            if ($_POST['abg_do'] === 'update') {
+                $e = self::doUpdate(time());
+                $msg = $e === '' ? 'Обновление поставлено. Обновите страницу — в шапке будет новая версия.' : 'Не обновилось: ' . $e;
+            } elseif ($_POST['abg_do'] === 'check') {
+                self::checkUpdate(time(), true);
+                $msg = 'Проверено.';
+            } elseif ($_POST['abg_do'] === 'rollback') {
+                $e = self::rollback();
+                $msg = $e === '' ? 'Прежняя версия возвращена.' : 'Не вернулось: ' . $e;
+            }
+        }
+        echo self::statusHtml(time(), $msg);
         exit;
     }
 
-    public static function statusHtml($now)
+    public static function statusHtml($now, $msg = '')
     {
         $h = function ($s) {
             return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
@@ -1739,6 +2008,39 @@ final class AbGate
             . '<h1 style="font-size:21px;margin:0 0 4px">Защита от ботов — ' . $h(self::$cfg['domain']) . '</h1>'
             . '<p style="color:#666;margin:0 0 12px">Привратник ' . $h(self::VERSION) . ', ' . $h(date('d.m.Y H:i', $now))
             . '. Страница открывается только по ключу — не пересылайте ссылку.</p>';
+        // обновление (с 0.4.0): кнопки шлют POST на этот же адрес с ключом
+        $ui = self::updateInfo();
+        $ud = (array)self::readPhp(self::updateFile());
+        $key = (string)self::$cfg['status_key'];
+        $form = function ($do, $label) use ($h, $key) {
+            return '<form method="post" action="/?abg=s&amp;k=' . $h(rawurlencode($key)) . '" style="display:inline-block;margin:4px 8px 0 0">'
+                . '<input type="hidden" name="abg_do" value="' . $h($do) . '"><button type="submit" style="font:inherit;padding:4px 12px">'
+                . $h($label) . '</button></form>';
+        };
+        $o .= '<div style="margin:0 0 14px;padding:10px 14px;background:#f3f6fb;border-radius:8px">';
+        if ($msg !== '') {
+            $o .= '<p style="margin:0 0 8px"><b>' . $h($msg) . '</b></p>';
+        }
+        if (!empty($ui['available'])) {
+            $o .= '<p style="margin:0 0 4px"><b>Есть новая версия ' . $h($ui['latest']) . '</b>'
+                . (!empty($ui['date']) ? ' от ' . $h($ui['date']) : '') . '. Что нового:</p>';
+            if (!empty($ud['notes'])) {
+                $o .= '<div style="white-space:pre-wrap;margin:0 0 6px;font-size:14px">' . $h($ud['notes']) . '</div>';
+            }
+            $o .= $form('update', 'Обновить до ' . $ui['latest']);
+        } else {
+            $o .= '<p style="margin:0">Обновления: ' . (isset($ui['checked'])
+                ? 'стоит последняя версия (проверено ' . $h($when($ui['checked'])) . ')' : 'ещё не проверялись')
+                . (!empty($ui['error']) ? ' — ' . $h($ui['error']) : '') . '.</p>';
+        }
+        if (!empty($ud['install_error'])) {
+            $o .= '<p style="margin:6px 0 0;color:#a33">Последняя попытка обновления: ' . $h($ud['install_error']) . '.</p>';
+        }
+        $o .= $form('check', 'Проверить сейчас');
+        if (!empty($ud['from']) && is_file(self::$cfg['data_dir'] . '/backup/' . $ud['from'] . '/gate.php')) {
+            $o .= $form('rollback', 'Вернуть версию ' . $ud['from']);
+        }
+        $o .= '</div>';
         $o .= '<h2 style="font-size:17px">Связь с сервером защиты</h2><p>Последний обмен: ' . $h($when(isset($st['hub_ok']) ? $st['hub_ok'] : 0))
             . '. Список от: ' . $h($when(isset($st['issued']) ? $st['issued'] : 0)) . '.'
             . (!empty($st['error']) ? ' <b style="color:#b00">Ошибка: ' . $h($st['error']) . '</b>' : ' Ошибок нет.') . '</p>';

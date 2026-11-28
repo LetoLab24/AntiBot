@@ -413,6 +413,75 @@ file_put_contents($logDir . '/' . date('Y-m-d', $now) . '.log', $lines);
 $agg = AbGate::aggregate($now);
 t('пример связки с языком', isset($agg['watch']['lang-card']['samples'][0][4]) && $agg['watch']['lang-card']['samples'][0][4] === 'en-US,en;q=0.9');
 
+// 0.4.0: обновление по кнопке — описание релиза с подписью, хэши файлов, копия и откат
+@unlink($tmp . '/data/update.php');
+$net = array();
+AbGate::$fetcher = function ($url) use (&$net) {
+    return isset($net[$url]) ? $net[$url] : null;
+};
+$repo = 'https://raw.example/AntiBot/';
+AbGate::$cfg['update_repo'] = $repo;
+$e = '';
+t('обновление: нет ответа — ошибка', AbGate::latestRelease($e) === null && strpos($e, 'нет ответа') === 0);
+$net[$repo . 'main/gate/LATEST.json'] = '{"version":"9.9.9"}';
+$net[$repo . 'main/gate/LATEST.sig'] = base64_encode('плохая подпись');
+t('обновление: неверная подпись — не принято', AbGate::latestRelease($e) === null && $e !== '');
+$ui = AbGate::updateInfo();
+t('обновление: по умолчанию новой версии нет', empty($ui['available']));
+if ($keys) {
+    $pk = openssl_pkey_get_private(file_get_contents($priv));
+    AbGate::$releasePub = $pubPem;
+    $gd = $tmp . '/gatedir';
+    @mkdir($gd, 0700, true);
+    foreach (array('gate.php', 'mark.js', 'sync.php', 'data.htaccess') as $f) {
+        file_put_contents($gd . '/' . $f, ($f === 'gate.php' || $f === 'sync.php' ? '<?php // старый ' : 'старый ') . $f);
+    }
+    AbGate::$gateDir = $gd;
+    $files = array('gate.php' => "<?php // новый gate\n", 'mark.js' => "// новый mark\n", 'sync.php' => "<?php // новый sync\n",
+        'data.htaccess' => "Deny from all\n");
+    $publish = function ($ver, array $files, array $extra = array()) use (&$net, $repo, $pk) {
+        $sha = array();
+        foreach ($files as $f => $c) {
+            $sha[$f] = hash('sha256', $c);
+            $net[$repo . 'gate-v' . $ver . '/gate/' . $f] = $c;
+        }
+        $man = json_encode(array_merge(array('version' => $ver, 'tag' => 'gate-v' . $ver, 'date' => '01.01.2027',
+            'notes' => 'Что нового: тест', 'files' => $sha), $extra));
+        openssl_sign($man, $sig, $pk, OPENSSL_ALGO_SHA256);
+        $net[$repo . 'main/gate/LATEST.json'] = $man;
+        $net[$repo . 'main/gate/LATEST.sig'] = base64_encode($sig);
+    };
+    $publish('9.9.9', $files);
+    $m = AbGate::latestRelease($e);
+    t('обновление: подписанное описание принято', is_array($m) && $m['version'] === '9.9.9' && $m['notes'] === 'Что нового: тест');
+    AbGate::checkUpdate(time(), true);
+    $ui = AbGate::updateInfo();
+    t('обновление: новая версия видна', !empty($ui['available']) && $ui['latest'] === '9.9.9');
+    t('обновление: на странице состояния — кнопка', strpos(AbGate::statusHtml(time()), 'Обновить до 9.9.9') !== false);
+    $net[$repo . 'gate-v9.9.9/gate/mark.js'] = "// подменённый\n";
+    t('обновление: подменённый файл — отказ', strpos(AbGate::doUpdate(time()), 'хэш не сошёлся: mark.js') === 0);
+    t('обновление: после отказа файлы прежние', file_get_contents($gd . '/mark.js') === 'старый mark.js');
+    $publish('9.9.9', $files);
+    t('обновление: поставлено', AbGate::doUpdate(time()) === '');
+    t('обновление: файлы новые', file_get_contents($gd . '/gate.php') === $files['gate.php'] && file_get_contents($gd . '/data.htaccess') === $files['data.htaccess']);
+    t('обновление: копия прежних', file_get_contents(AbGate::$cfg['data_dir'] . '/backup/' . AbGate::VERSION . '/mark.js') === 'старый mark.js');
+    t('обновление: кнопка «вернуть»', strpos(AbGate::statusHtml(time()), 'Вернуть версию ' . AbGate::VERSION) !== false);
+    t('обновление: откат', AbGate::rollback() === '' && file_get_contents($gd . '/gate.php') === '<?php // старый gate.php');
+    $publish('9.9.9', $files + array('evil.php' => '<?php // x'));
+    t('обновление: лишний файл в описании — не принято', AbGate::latestRelease($e) === null && strpos($e, 'лишний файл') !== false);
+    $publish('0.0.1', $files);
+    t('обновление: старая версия не ставится', strpos(AbGate::doUpdate(time()), 'стоит последняя версия') === 0);
+    $bad = $files;
+    $bad['gate.php'] = 'не php';
+    $publish('9.9.9', $bad);
+    t('обновление: не PHP — отказ', strpos(AbGate::doUpdate(time()), 'не PHP: gate.php') === 0);
+    AbGate::$gateDir = null;
+    AbGate::$releasePub = null;
+} else {
+    echo "SKIP: обновление с подписью — нет openssl (расширение или команда)\n";
+}
+AbGate::$fetcher = null;
+
 rmtree($tmp);
 echo ($fails ? "FAILED $fails of $count\n" : "OK $count tests\n");
 exit($fails ? 1 : 0);
