@@ -5,7 +5,7 @@
 # {stem} — первая часть домена сайта (shop для shop.example).
 
 [meta]
-version = 2026.11.26.1
+version = 2026.11.29.1
 
 [thresholds]
 # окно правил, минут
@@ -212,6 +212,8 @@ yandex = compatible; ?ya|yandex\.com/bots|yandex\w*bot
 google = googlebot|google-inspectiontool|googleother|adsbot-google|storebot-google|mediapartners-google|google-read-aloud|apis-google|feedfetcher-google|google-site-verification|google-pagerenderer|privacy preserving prefetch proxy
 bing = bingbot|msnbot|bingpreview|adidxbot
 mailru = mail\.ru_bot
+# Baidu: робот пишет «Baiduspider», адреса — *.crawl.baidu.com (28.11.2026)
+baidu = baiduspider
 
 [se_domains]
 yandex = .yandex.ru .yandex.net .yandex.com
@@ -219,6 +221,7 @@ yandex = .yandex.ru .yandex.net .yandex.com
 google = .googlebot.com .google.com
 bing = .search.msn.com
 mailru = .mail.ru
+baidu = .baidu.com .baidu.jp
 
 [se_nets]
 # сети поисковиков, чьи роботы ходят без имени в DNS. Адрес из сети — настоящий робот. Робот этого поисковика
