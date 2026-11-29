@@ -9,7 +9,7 @@ if (!class_exists('AbGate', false)) {
 
 final class AbGate
 {
-    const VERSION = '0.4.0';
+    const VERSION = '0.5.0';
     // Открытый ключ подписи релизов (с 0.4.0). Закрытый — только у авторов AntiBot, не у сервера защиты: обновление
     // приходит с GitHub, а не от сервера, и ставится, только если подпись и хэши файлов сошлись.
     const RELEASE_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7S3++kD6odv9rgjA/lgw\n/Z0rDOqcRxmuy1d7DVwOCnwVT150bDZJTrxCZFxJ2QyVHsGGxcRKhNuAAfzqTSm2\nHnjD0j63M5/YSLIBNuxi192oIWxiOZz1o6RfzqtqMIbcGMBc7CoHrdZT0Xo45QE6\ne6qFLV70MOza3wYebVC3x2PZ2kPDvVkvoysAnX/EjJo3AC0AePpoD6rLgN6zTxRB\nuYT0V4ndyMImn3kFkzfHqx2iF/UyKAhzz2XlSAgi7Ng9QsuxSfv9BJ5gSf7F/6Lt\nvYTy1ClLmhtXVMgdSBSlTnhBmaLBR6bGR3JKVhjU3RKP3z0VV+QLnoHKroiQcvNL\nWcuA2oxWz38bjBEyEG6O7+74mi46r3y5RVGWshxufyvSMhYYz7qXsponeihpLz65\nW07Z12arXr7pKNzWz4Ky1mZD3w0xgVk7yLyI3G7gmoCIzbxDauPx5tS9P1+BrFFz\nVLibqUcpk+XVHFsJELsFAS9y/JPh3ZlkZii9G8ccI/KVAgMBAAE=\n-----END PUBLIC KEY-----\n";
@@ -20,6 +20,8 @@ final class AbGate
     public static $ua = '';
     public static $ref = '';
     public static $al = '';         // Accept-Language (с 0.3.0)
+    public static $ch = '';         // Sec-CH-UA (с 0.5.0): Chrome по https присылает его всегда
+    public static $https = false;   // запрос пришёл по https (с 0.5.0): по http Chrome Sec-CH-UA не шлёт
     public static $whyLang = '';    // запрос закрыла связка по языку — на странице отказа совет про VPN
     public static $fetcher = null;  // тесты: function ($url) → строка или null вместо сети
     public static $releasePub = null;  // тесты: другой открытый ключ релизов
@@ -122,6 +124,8 @@ final class AbGate
         self::$ua = isset($_SERVER['HTTP_USER_AGENT']) ? (string)$_SERVER['HTTP_USER_AGENT'] : '';
         self::$ref = isset($_SERVER['HTTP_REFERER']) ? (string)$_SERVER['HTTP_REFERER'] : '';
         self::$al = isset($_SERVER['HTTP_ACCEPT_LANGUAGE']) ? substr((string)$_SERVER['HTTP_ACCEPT_LANGUAGE'], 0, 200) : '';
+        self::$ch = isset($_SERVER['HTTP_SEC_CH_UA']) ? substr((string)$_SERVER['HTTP_SEC_CH_UA'], 0, 200) : '';
+        self::$https = self::isHttps($_SERVER);
         $path = self::path(self::$uri);
         if ($path === '/wp-cron.php') {
             return;
@@ -191,6 +195,44 @@ final class AbGate
             }
         }
         return $remote;
+    }
+
+    // https ли запрос (с 0.5.0): сервер говорит сам (HTTPS, порт 443, REQUEST_SCHEME) или доверенный прокси — заголовком.
+    // Не понять — считаем, что нет: тогда связки с noch не срабатывают никогда (по http Chrome Sec-CH-UA не шлёт).
+    public static function isHttps(array $srv)
+    {
+        if (!empty($srv['HTTPS']) && strtolower((string)$srv['HTTPS']) !== 'off') {
+            return true;
+        }
+        if ((isset($srv['SERVER_PORT']) && (int)$srv['SERVER_PORT'] === 443)
+            || (isset($srv['REQUEST_SCHEME']) && strtolower((string)$srv['REQUEST_SCHEME']) === 'https')) {
+            return true;
+        }
+        $remote = isset($srv['REMOTE_ADDR']) ? trim((string)$srv['REMOTE_ADDR']) : '';
+        if ($remote !== '' && self::$cfg['trusted_proxies'] && self::inList($remote, self::$cfg['trusted_proxies'])) {
+            foreach (array('HTTP_X_FORWARDED_PROTO', 'HTTP_X_FORWARDED_SCHEME') as $h) {
+                if (isset($srv[$h])) {
+                    $p = explode(',', (string)$srv[$h]);
+                    if (strtolower(trim($p[0])) === 'https') {
+                        return true;
+                    }
+                }
+            }
+            if (isset($srv['HTTP_X_FORWARDED_SSL']) && strtolower((string)$srv['HTTP_X_FORWARDED_SSL']) === 'on') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Имя — обычного Chrome (Windows, Mac, Linux, Android): «Chrome/NNN.0.0.0 Safari/537.36» в конце. Edge, Opera,
+    // Яндекс Браузер, Samsung Internet, Chrome на iPhone, встроенный браузер приложений (wv, Version/) — нет: они шлют
+    // Sec-CH-UA по-своему или не шлют вовсе (с 0.5.0).
+    public static function chromeLike($ua)
+    {
+        $ua = (string)$ua;
+        return (bool)preg_match('~Chrome/\d+\.0\.0\.0 (?:Mobile )?Safari/537\.36$~', $ua)
+            && !preg_match('~Edg/|EdgA/|OPR/|YaBrowser/|YaSearchBrowser/|SamsungBrowser/|CriOS/|; wv\)|Version/\d~', $ua);
     }
 
     public static function path($uri)
@@ -557,9 +599,18 @@ final class AbGate
 
     // Связка примет: все указанные условия сразу. ua, ref, path — регулярные выражения без учёта регистра,
     // ua_in — имена целиком, noref — без Referer, method — GET/POST/HEAD, nolang — среди языков браузера нет такого
-    // (например ru: у покупателей из России он есть почти всегда, у сборщиков с зарубежных адресов — en-US).
-    public static function ruleMatch(array $r, $ua, $ref, $uri, $method, $al = null)
+    // (например ru: у покупателей из России он есть почти всегда, у сборщиков с зарубежных адресов — en-US),
+    // noch — имя обычного Chrome, а заголовка Sec-CH-UA нет (с 0.5.0; Chrome по https шлёт его всегда, программы
+    // под именем Chrome — обычно нет). Только по https: по http не срабатывает никогда.
+    public static function ruleMatch(array $r, $ua, $ref, $uri, $method, $al = null, $ch = null, $https = null)
     {
+        if (!empty($r['noch'])) {
+            $chv = $ch === null ? self::$ch : (string)$ch;
+            $hs = $https === null ? self::$https : (bool)$https;
+            if (!$hs || $chv !== '' || !self::chromeLike($ua)) {
+                return false;
+            }
+        }
         if (!empty($r['nolang']) && self::langHas($al === null ? self::$al : (string)$al, $r['nolang'])) {
             return false;
         }
@@ -710,6 +761,9 @@ final class AbGate
             }
             $out['nolang'] = $l;
         }
+        if (!empty($r['noch'])) {
+            $out['noch'] = true;
+        }
         if (!empty($r['method'])) {
             $m = strtoupper((string)$r['method']);
             if (!in_array($m, array('GET', 'POST', 'HEAD'), true)) {
@@ -718,10 +772,12 @@ final class AbGate
             }
             $out['method'] = $m;
         }
-        // язык браузера вместе с «без Referer» или адресом страницы — достаточно: у людей нужный язык есть почти всегда
+        // язык браузера (nolang) или «Chrome без Sec-CH-UA» (noch) вместе с «без Referer» или адресом страницы — достаточно:
+        // у людей нужный язык есть почти всегда, а Chrome по https шлёт Sec-CH-UA всегда
+        $weak = !empty($out['nolang']) || !empty($out['noch']);
         if (empty($out['ua']) && empty($out['ua_in']) && empty($out['ref'])
-            && !(!empty($out['nolang']) && (!empty($out['noref']) || !empty($out['path'])))) {
-            $err = 'нужно ua, ua_in, ref или nolang вместе с noref или path: по одному адресу страницы или «без Referer» ходят и люди';
+            && !($weak && (!empty($out['noref']) || !empty($out['path'])))) {
+            $err = 'нужно ua, ua_in, ref или nolang/noch вместе с noref или path: по одному адресу страницы или «без Referer» ходят и люди';
             return null;
         }
         if (!empty($out['ref']) && !empty($out['noref'])) {
@@ -1161,7 +1217,8 @@ final class AbGate
             $uri = preg_replace('~([?&]k=)[^&]*~', '$1*', $uri);
         }
         $ref = isset($_SERVER['HTTP_REFERER']) ? (string)$_SERVER['HTTP_REFERER'] : '';
-        // 11-я колонка: что сработало — «!причина» закрыло запрос, без «!» — только отметка (watch); 12-я — язык браузера (с 0.3.0)
+        // 11-я колонка: что сработало — «!причина» закрыло запрос, без «!» — только отметка (watch); 12-я — язык браузера (с 0.3.0);
+        // 13-я — Sec-CH-UA (с 0.5.0): 1 — есть, 0 — нет (запрос по https), «-» — не https, не применимо
         $tags = array_keys(self::$tags);
         if (self::$why !== '') {
             $tags[] = '!' . self::$why;
@@ -1170,6 +1227,7 @@ final class AbGate
             time(), self::$ip, self::$method, self::$kind, self::clean($uri, 400), $code === false ? 200 : (int)$code,
             self::$hasMark ? 1 : 0, self::$exempt ? 1 : 0, self::clean(self::$ua, 300), self::clean($ref, 200),
             self::clean(implode(',', $tags), 300), self::clean(self::$al, 80),
+            self::$ch !== '' ? '1' : (self::$https ? '0' : '-'),
         )) . "\n";
         $dir = self::$cfg['data_dir'] . '/log';
         if (!is_dir($dir)) {
@@ -1286,6 +1344,7 @@ final class AbGate
         $total = 0;
         $pages = 0;
         $pagesMark = 0;
+        $u = array();
         foreach ($rows as $c) {
             list($ts, $ip, $meth, $kind, $uri, $code, $mark, $exempt, $ua, $ref) = $c;
             $total++;
@@ -1294,6 +1353,50 @@ final class AbGate
             // не выполняют, на маленьком сайте они занижали бы долю почти до нуля (с 0.2.1)
             if ((int)$exempt || self::isAllowed($ip)) {
                 continue;
+            }
+            // с 0.5.0: сводка по именам браузеров — пул «по 1–30 страниц с адреса» до порога подозрительных не доходит
+            if ($isPage || $kind === 'static' || $kind === 'js') {
+                $uk = substr($ua, 0, 160);
+                if (!isset($u[$uk]) && count($u) < 3000) {
+                    $u[$uk] = array('ips' => array(), 'pages' => 0, 'noref' => 0, 'cat_noref' => 0, 'nomark' => 0, 'refused' => 0);
+                }
+                if (isset($u[$uk]) && (isset($u[$uk]['ips'][$ip]) || count($u[$uk]['ips']) < 5000)) {
+                    $x =& $u[$uk];
+                    if (!isset($x['ips'][$ip])) {
+                        $x['ips'][$ip] = array(0, 0, 0, 0, 0);   // страниц, метка, картинки, без ru, без Sec-CH-UA
+                    }
+                    $v =& $x['ips'][$ip];
+                    if ($isPage) {
+                        $v[0]++;
+                        $x['pages']++;
+                        if ($ref === '') {
+                            $x['noref']++;
+                            if ($kind !== 'page') {
+                                $x['cat_noref']++;
+                            }
+                        }
+                        if (!(int)$mark) {
+                            $x['nomark']++;
+                        }
+                        if (in_array((int)$code, array(403, 429), true)) {
+                            $x['refused']++;
+                        }
+                        if (isset($c[11])) {
+                            // без ru — адрес, у которого ни на одной странице русского языка не было (2 — был)
+                            $v[3] = self::langHas($c[11], 'ru') ? 2 : ($v[3] === 2 ? 2 : 1);
+                        }
+                        if (isset($c[12]) && $c[12] === '0' && self::chromeLike($ua)) {
+                            $v[4] = 1;
+                        }
+                    }
+                    if ((int)$mark) {
+                        $v[1] = 1;
+                    }
+                    if ($kind === 'static') {
+                        $v[2] = 1;
+                    }
+                    unset($v, $x);
+                }
             }
             if ($isPage) {
                 $pages++;
@@ -1386,8 +1489,52 @@ final class AbGate
             $watch[$id] = array('hits' => $x['hits'], 'blocked' => $x['blocked'], 'ips' => count($x['ips']),
                 'mark_ips' => $mk, 'static_ips' => $st, 'samples' => $x['samples']);
         }
-        return array('suspects' => $sus, 'watch' => $watch, 'stats' => array('req_hour' => $total, 'ips_hour' => count($ips),
+        return array('suspects' => $sus, 'watch' => $watch, 'uas' => self::uaSummary($u),
+            'stats' => array('req_hour' => $total, 'ips_hour' => count($ips),
             'pages_hour' => $pages, 'mark_share' => $pages ? round($pagesMark / $pages, 3) : null));
+    }
+
+    // Сводка по именам браузеров за час (с 0.5.0): до 30 имён с наибольшим числом адресов (от двух). По каждому — адресов,
+    // страниц, страниц без Referer (всего и на каталоге, карточках, поиске), без метки, отказов; адресов с меткой,
+    // с картинками, без русского языка, «Chrome без Sec-CH-UA», «разовых» (1–30 страниц), больше всего страниц с одного
+    // адреса и до пяти адресов для примера. Так сервер защиты видит пул, где с каждого адреса — всего несколько страниц.
+    public static function uaSummary(array $u)
+    {
+        $out = array();
+        foreach ($u as $name => $x) {
+            $n = count($x['ips']);
+            if ($n < 2 || $x['pages'] === 0) {
+                continue;
+            }
+            $once = $mk = $st = $nl = $nc = $maxp = 0;
+            $smp = array();
+            foreach ($x['ips'] as $ip => $v) {
+                if ($v[0] >= 1 && $v[0] <= 30) {
+                    $once++;
+                }
+                $mk += $v[1];
+                $st += $v[2];
+                $nl += $v[3] === 1 ? 1 : 0;
+                $nc += $v[4];
+                $maxp = max($maxp, $v[0]);
+                if ($v[0] > 0 && count($smp) < 5) {
+                    $smp[] = (string)$ip;
+                }
+            }
+            // адреса для примера — только у имени, похожего на пул (от 5 разовых адресов, большинство страниц без Referer
+            // или без метки): адреса обычных посетителей в хаб не уходят
+            if ($once < 5 || ($x['noref'] * 2 < $x['pages'] && $x['nomark'] * 5 < $x['pages'] * 4)) {
+                $smp = array();
+            }
+            $out[] = array('ua' => (string)$name, 'ips' => $n, 'pages' => $x['pages'], 'noref' => $x['noref'],
+                'cat_noref' => $x['cat_noref'], 'nomark' => $x['nomark'], 'refused' => $x['refused'], 'once_ips' => $once,
+                'mark_ips' => $mk, 'static_ips' => $st, 'nolang_ips' => $nl, 'noch_ips' => $nc, 'max_ip_pages' => $maxp,
+                'samples' => $smp);
+        }
+        usort($out, function ($a, $b) {
+            return $b['ips'] === $a['ips'] ? $b['pages'] - $a['pages'] : $b['ips'] - $a['ips'];
+        });
+        return array_slice($out, 0, 30);
     }
 
     public static function state(array $set = array())
@@ -1440,7 +1587,7 @@ final class AbGate
         $body = json_encode(array(
             'gate' => self::VERSION, 'php' => PHP_VERSION, 'engine' => self::$cfg['engine'],
             'list_ver' => isset($st['ver']) ? $st['ver'] : '', 'list_issued' => isset($st['issued']) ? $st['issued'] : 0,
-            'stats' => $agg['stats'], 'suspects' => $agg['suspects'], 'watch' => (object)$agg['watch'],
+            'stats' => $agg['stats'], 'suspects' => $agg['suspects'], 'watch' => (object)$agg['watch'], 'uas' => $agg['uas'],
             'shared' => self::sharedModes(), 'mine' => array('rules' => count($m['items']), 'errors' => count($m['errors'])),
             'offers' => $m['offer'] ? array_slice($m['items'], 0, 500) : array(),
             'server_ips' => array_values((array)self::$cfg['server_ips']),

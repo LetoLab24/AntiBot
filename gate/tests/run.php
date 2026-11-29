@@ -413,6 +413,69 @@ file_put_contents($logDir . '/' . date('Y-m-d', $now) . '.log', $lines);
 $agg = AbGate::aggregate($now);
 t('пример связки с языком', isset($agg['watch']['lang-card']['samples'][0][4]) && $agg['watch']['lang-card']['samples'][0][4] === 'en-US,en;q=0.9');
 
+// 0.5.0: «Chrome без Sec-CH-UA» (noch) и сводка по именам браузеров (uas)
+$chW = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+$chA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36';
+t('chromeLike: Windows Chrome', AbGate::chromeLike($chW));
+t('chromeLike: Android Chrome', AbGate::chromeLike($chA));
+t('chromeLike: Edge — нет', !AbGate::chromeLike($chW . ' Edg/131.0.0.0'));
+t('chromeLike: Яндекс Браузер — нет', !AbGate::chromeLike('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 YaBrowser/24.6.0.0 Safari/537.36'));
+t('chromeLike: Samsung Internet — нет', !AbGate::chromeLike('Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/25.0 Chrome/121.0.0.0 Mobile Safari/537.36'));
+t('chromeLike: встроенный браузер приложения (wv) — нет', !AbGate::chromeLike('Mozilla/5.0 (Linux; Android 13; SM-A536B; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36'));
+t('chromeLike: Safari — нет', !AbGate::chromeLike('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15'));
+t('chromeLike: Googlebot — нет', !AbGate::chromeLike('Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.204 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'));
+$nr = AbGate::cleanRule(array('noch' => 1, 'noref' => true, 'path' => '^/product/'), $e);
+t('noch + noref + path — принята', is_array($nr) && $nr['noch'] === true && $e === '');
+t('noch один — не принята', AbGate::cleanRule(array('noch' => true), $e) === null);
+t('noch + ua по обычному Chrome без noref и path — не принята', AbGate::cleanRule(array('noch' => true, 'ua' => 'Chrome/'), $e) === null);
+t('noch: без Sec-CH-UA по https — совпала', AbGate::ruleMatch($nr, $chW, '', '/product/a', 'GET', 'ru-RU', '', true));
+t('noch: с Sec-CH-UA — нет', !AbGate::ruleMatch($nr, $chW, '', '/product/a', 'GET', 'ru-RU', '"Chromium";v="131"', true));
+t('noch: по http — нет', !AbGate::ruleMatch($nr, $chW, '', '/product/a', 'GET', 'ru-RU', '', false));
+t('noch: не Chrome (Firefox) — нет', !AbGate::ruleMatch($nr, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0) Gecko/20100101 Firefox/145.0', '', '/product/a', 'GET', 'ru-RU', '', true));
+t('noch: Яндекс Браузер без Sec-CH-UA — нет', !AbGate::ruleMatch($nr, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 YaBrowser/24.6.0.0 Safari/537.36', '', '/product/a', 'GET', 'ru-RU', '', true));
+t('noch: с Referer — нет', !AbGate::ruleMatch($nr, $chW, 'https://yandex.ru/', '/product/a', 'GET', 'ru-RU', '', true));
+t('https: HTTPS=on', AbGate::isHttps(array('HTTPS' => 'on')));
+t('https: HTTPS=off — нет', !AbGate::isHttps(array('HTTPS' => 'off', 'SERVER_PORT' => '80')));
+t('https: порт 443', AbGate::isHttps(array('SERVER_PORT' => '443')));
+t('https: X-Forwarded-Proto от чужого адреса — нет', !AbGate::isHttps(array('REMOTE_ADDR' => '203.0.113.5', 'HTTP_X_FORWARDED_PROTO' => 'https')));
+$tp = AbGate::$cfg['trusted_proxies'];
+AbGate::$cfg['trusted_proxies'] = array('127.0.0.1');
+t('https: X-Forwarded-Proto от доверенного прокси', AbGate::isHttps(array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_PROTO' => 'https')));
+AbGate::$cfg['trusted_proxies'] = $tp;
+// пул: 12 адресов под одним именем, по 3 карточки без Referer и без метки, без Sec-CH-UA; плюс 2 человека с меткой
+$lines = '';
+for ($i = 0; $i < 12; $i++) {
+    for ($k = 0; $k < 3; $k++) {
+        $lines .= implode("\t", array($now - 600 + $i * 10 + $k, '203.0.113.' . (150 + $i), 'GET', 'product', '/product/p' . $k . '/', 200, 0, 0,
+            $chW, '', '', 'ru-RU,ru;q=0.9', '0')) . "\n";
+    }
+}
+for ($i = 0; $i < 2; $i++) {
+    $lines .= implode("\t", array($now - 300, '198.51.100.' . (200 + $i), 'GET', 'product', '/product/x/', 200, 1, 0,
+        $chA, 'https://yandex.ru/', '', 'ru-RU', '1')) . "\n";
+    $lines .= implode("\t", array($now - 299, '198.51.100.' . (200 + $i), 'GET', 'catalog', '/product-category/y/', 200, 1, 0,
+        $chA, 'https://shop.example/', '', 'en-US', '1')) . "\n";
+}
+$lines .= implode("\t", array($now - 200, '203.0.113.199', 'GET', 'product', '/product/z/', 200, 0, 0, 'OneOff/1.0', '', '', '', '-')) . "\n";
+file_put_contents($logDir . '/' . date('Y-m-d', $now) . '.log', $lines);
+$agg = AbGate::aggregate($now);
+$byUa = array();
+foreach ($agg['uas'] as $x) {
+    $byUa[$x['ua']] = $x;
+}
+$p = isset($byUa[$chW]) ? $byUa[$chW] : array();
+t('uas: пул — первым по числу адресов', isset($agg['uas'][0]) && $agg['uas'][0]['ua'] === $chW);
+t('uas: пул — адресов, страниц, разовых', $p && $p['ips'] === 12 && $p['pages'] === 36 && $p['once_ips'] === 12 && $p['max_ip_pages'] === 3);
+t('uas: пул — без Referer, на карточках, без метки', $p && $p['noref'] === 36 && $p['cat_noref'] === 36 && $p['nomark'] === 36 && $p['mark_ips'] === 0);
+t('uas: пул — без Sec-CH-UA 12, с ru — 0 без ru', $p && $p['noch_ips'] === 12 && $p['nolang_ips'] === 0);
+t('uas: пул — до пяти примеров', $p && count($p['samples']) === 5);
+$h = isset($byUa[$chA]) ? $byUa[$chA] : array();
+t('uas: люди — с меткой, с Referer, с Sec-CH-UA', $h && $h['ips'] === 2 && $h['mark_ips'] === 2 && $h['noref'] === 0 && $h['noch_ips'] === 0
+    && $h['nolang_ips'] === 0);
+t('uas: у имени с людьми адресов для примера нет', $h && $h['samples'] === array());
+t('uas: одно имя с одного адреса — не в сводке', !isset($byUa['OneOff/1.0']));
+t('uas: не больше 30 имён', count($agg['uas']) <= 30);
+
 // 0.4.0: обновление по кнопке — описание релиза с подписью, хэши файлов, копия и откат
 @unlink($tmp . '/data/update.php');
 $net = array();
