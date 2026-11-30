@@ -295,6 +295,18 @@ $mob = 'Mozilla/5.0 (Linux; Android 14; SM-S938B) AppleWebKit/537.36 (KHTML, lik
 t('rule all conditions', $q('203.0.113.12', $mob, '', '/catalog/lcd/') === 1 && AbGate::$why === 'mob');
 t('rule: with referer no match', $q('203.0.113.12', $mob, 'https://example.org/', '/catalog/lcd/') === 0);
 t('rule: other path no match', $q('203.0.113.12', $mob, '', '/about/') === 0);
+// 0.5.1: роботы ИИ и превью мессенджеров — мимо сетей хостингов и связок без имени в условии
+$exa = 'Mozilla/5.0 (compatible; ExaSearchBot/1.0; +https://exa.ai/bot)';
+t('open bot: ИИ и превью по имени', AbGate::isOpenBot($exa) && AbGate::isOpenBot('TelegramBot (like TwitterBot)')
+    && AbGate::isOpenBot('Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)'));
+t('open bot: обычный браузер — нет', !AbGate::isOpenBot($ua) && !AbGate::isOpenBot($mob) && !AbGate::isOpenBot(''));
+t('open bot: сеть хостинга пропускает', $q('198.18.1.1', $exa) === 0 && !AbGate::$tags);
+t('open bot: сеть сканеров закрывает', $q('198.20.1.1', $exa) === 1 && AbGate::$why === '@bans');
+t('open bot: адрес из списка закрывает', $q('203.0.113.10', $exa) === 1 && AbGate::$why === '@bans');
+t('open bot: связка без имени не трогает', $q('203.0.113.12', 'TelegramBot (like TwitterBot)', 'https://www.yandex.ru/') === 0
+    && !AbGate::$tags);
+$petal = 'Mozilla/5.0 (Linux; Android 14; SM-S938B) AppleWebKit/537.36 (compatible; PetalBot;+https://webmaster.petalsearch.com/site/petalbot)';
+t('open bot: связка с именем действует', $q('203.0.113.12', $petal, '', '/catalog/lcd/') === 1 && AbGate::$why === 'mob');
 AbGate::$cfg['shared'] = array('bans' => 'watch', 'nets' => 'off', 'names' => 'on', 'seo' => 'off', 'patterns' => 'watch');
 t('watch: ip passes and is tagged', $q('203.0.113.10', $ua) === 0 && isset(AbGate::$tags['@bans']));
 t('off: net passes untagged', $q('198.18.1.1', $ua) === 0 && !AbGate::$tags);

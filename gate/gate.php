@@ -9,7 +9,7 @@ if (!class_exists('AbGate', false)) {
 
 final class AbGate
 {
-    const VERSION = '0.5.0';
+    const VERSION = '0.5.1';
     // Открытый ключ подписи релизов (с 0.4.0). Закрытый — только у авторов AntiBot, не у сервера защиты: обновление
     // приходит с GitHub, а не от сервера, и ставится, только если подпись и хэши файлов сошлись.
     const RELEASE_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7S3++kD6odv9rgjA/lgw\n/Z0rDOqcRxmuy1d7DVwOCnwVT150bDZJTrxCZFxJ2QyVHsGGxcRKhNuAAfzqTSm2\nHnjD0j63M5/YSLIBNuxi192oIWxiOZz1o6RfzqtqMIbcGMBc7CoHrdZT0Xo45QE6\ne6qFLV70MOza3wYebVC3x2PZ2kPDvVkvoysAnX/EjJo3AC0AePpoD6rLgN6zTxRB\nuYT0V4ndyMImn3kFkzfHqx2iF/UyKAhzz2XlSAgi7Ng9QsuxSfv9BJ5gSf7F/6Lt\nvYTy1ClLmhtXVMgdSBSlTnhBmaLBR6bGR3JKVhjU3RKP3z0VV+QLnoHKroiQcvNL\nWcuA2oxWz38bjBEyEG6O7+74mi46r3y5RVGWshxufyvSMhYYz7qXsponeihpLz65\nW07Z12arXr7pKNzWz4Ky1mZD3w0xgVk7yLyI3G7gmoCIzbxDauPx5tS9P1+BrFFz\nVLibqUcpk+XVHFsJELsFAS9y/JPh3ZlkZii9G8ccI/KVAgMBAAE=\n-----END PUBLIC KEY-----\n";
@@ -468,6 +468,19 @@ final class AbGate
         return false;
     }
 
+    // Роботы ИИ-поиска и превью ссылок в мессенджерах — по имени (с 0.5.1). ИИ-поиск ходит с облачных адресов, превью
+    // приходит без Referer и без русского языка браузера, поэтому сети хостингов и связки без имени в условии их не
+    // закрывают. Баны адресов, имена из общего списка, свои правила сайта и связки с ua/ua_in действуют и на них.
+    public static function isOpenBot($ua)
+    {
+        return self::rx('gptbot|oai-searchbot|chatgpt-user|claudebot|claude-user|claude-searchbot|anthropic-ai|'
+            . 'perplexitybot|perplexity-user|amazonbot|amzn-searchbot|applebot|meta-externalagent|meta-externalfetcher|'
+            . 'facebookbot|petalbot|duckassistbot|duckduckbot|bytespider|ccbot|cohere-ai|mistralai-user|deepseek|youbot|'
+            . 'timpibot|exasearchbot|shapbot|keenablebot|riverbot|cogbot|generalretrievalbot|lanumbot|floxisbot|pipericbot|'
+            . 'facebookexternalhit|telegrambot|whatsapp|vkshare|viber|slackbot|discordbot|twitterbot|linkedinbot|'
+            . 'skypeuripreview|odklbot|pinterestbot', (string)$ua);
+    }
+
     public static function rdnsOk($ip, array $suffixes)
     {
         $f = self::$cfg['data_dir'] . '/dns/' . sha1($ip . '|' . implode(',', $suffixes)) . '.txt';
@@ -664,6 +677,7 @@ final class AbGate
                 return $r;
             }
         }
+        $open = $ua !== '' && self::isOpenBot($ua);
         $bin = @inet_pton($ip);
         if ($bin !== false) {
             foreach ($l['nets'] as $n) {
@@ -671,6 +685,9 @@ final class AbGate
                     continue;
                 }
                 $g = (is_array($n) && isset($n[2]) && $n[2] === 'bans') ? 'bans' : 'nets';
+                if ($open && $g === 'nets') {
+                    continue;
+                }
                 $r = self::verdict('@' . $g, self::mode($g), (is_array($n) && isset($n[1]) && (int)$n[1] === 2) ? 2 : 1);
                 if ($r) {
                     return $r;
@@ -698,6 +715,9 @@ final class AbGate
         $pm = self::mode('patterns');
         if ($pm !== 'off') {
             foreach ($l['rules'] as $rule) {
+                if ($open && empty($rule['ua']) && empty($rule['ua_set'])) {
+                    continue;
+                }
                 if (self::ruleMatch($rule, $ua, $ref, $uri, $method)) {
                     $r = self::verdict((string)$rule['id'], ($pm === 'on' && $rule['mode'] === 'on') ? 'on' : 'watch', 1);
                     if ($r) {
