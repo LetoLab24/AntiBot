@@ -5,7 +5,7 @@
 # {stem} — первая часть домена сайта (shop для shop.example).
 
 [meta]
-version = 2026.11.29.1
+version = 2026.12.01.1
 
 [thresholds]
 # окно правил, минут
@@ -245,6 +245,7 @@ list =
     bytespider bytedance
     ccbot commoncrawl
     amazonbot amazon
+    amzn-searchbot amazon
     applebot apple
     meta-externalagent meta
     meta-externalfetcher meta
@@ -257,6 +258,15 @@ list =
     deepseek deepseek
     youbot you
     timpibot timpi
+    exasearchbot exa
+    shapbot parallel
+    keenablebot keenable
+    riverbot river
+    cogbot cog
+    generalretrievalbot generalretrieval
+    lanumbot lanum
+    floxisbot floxis
+    pipericbot piperic
 
 [ai_rdns]
 apple = .applebot.apple.com
