@@ -9,7 +9,7 @@ if (!class_exists('AbGate', false)) {
 
 final class AbGate
 {
-    const VERSION = '0.5.1';
+    const VERSION = '0.6.0';
     // Открытый ключ подписи релизов (с 0.4.0). Закрытый — только у авторов AntiBot, не у сервера защиты: обновление
     // приходит с GitHub, а не от сервера, и ставится, только если подпись и хэши файлов сошлись.
     const RELEASE_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7S3++kD6odv9rgjA/lgw\n/Z0rDOqcRxmuy1d7DVwOCnwVT150bDZJTrxCZFxJ2QyVHsGGxcRKhNuAAfzqTSm2\nHnjD0j63M5/YSLIBNuxi192oIWxiOZz1o6RfzqtqMIbcGMBc7CoHrdZT0Xo45QE6\ne6qFLV70MOza3wYebVC3x2PZ2kPDvVkvoysAnX/EjJo3AC0AePpoD6rLgN6zTxRB\nuYT0V4ndyMImn3kFkzfHqx2iF/UyKAhzz2XlSAgi7Ng9QsuxSfv9BJ5gSf7F/6Lt\nvYTy1ClLmhtXVMgdSBSlTnhBmaLBR6bGR3JKVhjU3RKP3z0VV+QLnoHKroiQcvNL\nWcuA2oxWz38bjBEyEG6O7+74mi46r3y5RVGWshxufyvSMhYYz7qXsponeihpLz65\nW07Z12arXr7pKNzWz4Ky1mZD3w0xgVk7yLyI3G7gmoCIzbxDauPx5tS9P1+BrFFz\nVLibqUcpk+XVHFsJELsFAS9y/JPh3ZlkZii9G8ccI/KVAgMBAAE=\n-----END PUBLIC KEY-----\n";
@@ -61,6 +61,8 @@ final class AbGate
             'mark_url' => '/?abg=m',
             'challenge' => false,
             'challenge_pages' => 30,
+            // с 0.6.0: связка примет вместо отказа показывает проверку браузера (false — отказ 403, как до 0.6.0)
+            'pattern_challenge' => true,
             'suspect_pages' => 20,
             'rate_hour' => 600,
             'head_hits' => 20,
@@ -144,8 +146,18 @@ final class AbGate
         self::$exempt = self::isAllowed(self::$ip) || self::isSearchEngine(self::$ip, self::$ua);
         if (!self::$exempt) {
             $ban = self::banKind(self::$ip, self::$ua);
-            if ($ban) {
+            $act = self::decide($ban, self::$why, self::$hasMark, self::$method, self::isAjax());
+            if ($act === 'deny') {
                 self::deny($ban);
+            }
+            if ($act === 'challenge') {
+                self::serveChallenge();
+            }
+            if ($ban) {
+                // связка, а у браузера есть метка: пропускаем, в журнал — только отметка (хаб видит «с меткой»)
+                self::$tags[self::$why] = 1;
+                self::$why = '';
+                self::$whyLang = '';
             }
             if (self::$kind === 'probe' || self::$kind === 'sqli') {
                 self::countProbe(self::$ip, self::$kind === 'sqli' ? (int)self::$cfg['scan_hits'] : 1);
@@ -730,6 +742,33 @@ final class AbGate
         return 0;
     }
 
+    // Связка из хаба (а не группа общего списка, свои правила или сканер на месте).
+    public static function isPatternWhy($why)
+    {
+        $why = (string)$why;
+        return $why !== '' && $why[0] !== '@' && $why !== 'own' && $why !== 'local';
+    }
+
+    // Что делать с запросом после banKind (с 0.6.0): 'pass', 'challenge' или 'deny'.
+    // Связка — приметы, а не доказательство: под ней бывает и человек (например, с давно не обновлённым браузером).
+    // Поэтому браузер без метки получает страницу проверки: скрипт ставит метку, и страница открывается сама.
+    // Программа без JavaScript дальше не проходит. Браузер с меткой проходит, связка пишется только отметкой.
+    // Отказ 403 — по группам общего списка, своим правилам, сканеру на месте; по связке — запросам, которые
+    // проверку пройти не могут (не GET, AJAX), и если на сайте 'pattern_challenge' => false.
+    public static function decide($ban, $why, $hasMark, $method, $ajax)
+    {
+        if (!$ban) {
+            return 'pass';
+        }
+        if (!self::isPatternWhy($why) || empty(self::$cfg['pattern_challenge'])) {
+            return 'deny';
+        }
+        if ($hasMark) {
+            return 'pass';
+        }
+        return ($method === 'GET' && !$ajax) ? 'challenge' : 'deny';
+    }
+
     // ------------------------------------------------------------------ свои правила сайта (my-rules.php)
 
     public static function realRefs()
@@ -942,19 +981,26 @@ final class AbGate
         return false;
     }
 
-    public static function banPage($ip)
+    // «напишите …» для страниц отказа и проверки: почта, ссылка или текст из 'contact'
+    public static function contactHow()
     {
         $c = (string)self::$cfg['contact'];
         $h = htmlspecialchars($c, ENT_QUOTES, 'UTF-8');
         if ($c === '') {
-            $how = 'напишите владельцу сайта';
-        } elseif (strpos($c, '@') !== false && strpos($c, '/') === false) {
-            $how = 'напишите на <a href="mailto:' . $h . '">' . $h . '</a>';
-        } elseif (preg_match('~^https?://~', $c)) {
-            $how = 'напишите нам: <a href="' . $h . '">' . $h . '</a>';
-        } else {
-            $how = 'напишите нам: ' . $h;
+            return 'напишите владельцу сайта';
         }
+        if (strpos($c, '@') !== false && strpos($c, '/') === false) {
+            return 'напишите на <a href="mailto:' . $h . '">' . $h . '</a>';
+        }
+        if (preg_match('~^https?://~', $c)) {
+            return 'напишите нам: <a href="' . $h . '">' . $h . '</a>';
+        }
+        return 'напишите нам: ' . $h;
+    }
+
+    public static function banPage($ip)
+    {
+        $how = self::contactHow();
         $ipH = htmlspecialchars($ip, ENT_QUOTES, 'UTF-8');
         $dom = htmlspecialchars((string)self::$cfg['domain'], ENT_QUOTES, 'UTF-8');
         if (self::$whyLang !== '') {
@@ -1200,16 +1246,28 @@ final class AbGate
             header('X-Robots-Tag: noindex');
             header('Retry-After: 1');
         }
-        echo '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,'
+        echo self::challengePage(self::$ip);
+        exit;
+    }
+
+    // Страница проверки браузера: метка вписана сразу (mark.js ставит cookie), затем страница открывается заново.
+    // Не открылась за три попытки в течение минуты или cookie не сохранилась — подсказка и контакт (с 0.6.0).
+    public static function challengePage($ip)
+    {
+        $ipH = htmlspecialchars($ip, ENT_QUOTES, 'UTF-8');
+        return '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,'
             . 'initial-scale=1"><meta name="robots" content="noindex"><title>Проверка браузера</title></head>'
             . '<body style="margin:0;background:#f5f6f8;color:#222;font:16px/1.55 Arial,Helvetica,sans-serif">'
             . '<div style="max-width:560px;margin:48px auto;padding:28px 24px;background:#fff;border-radius:10px">'
-            . '<p>Проверяем браузер, страница сейчас откроется…</p>'
+            . '<p id="abw">Проверяем браузер, страница сейчас откроется…</p>'
+            . '<div id="abf" hidden><p>Страница не открылась сама. Разрешите этому сайту сохранять cookie и обновите страницу.</p>'
+            . '<p>Если не помогло, ' . self::contactHow() . ' и укажите ваш адрес: <b>' . $ipH . '</b>.</p></div>'
             . '<noscript><p>Включите JavaScript, чтобы открыть сайт.</p></noscript></div>'
-            . self::markSnippet(self::$ip, true)
-            . '<script>(function(){try{var n=+(sessionStorage.getItem("abr")||0);if(n>2)return;sessionStorage.setItem("abr",n+1);}'
-            . 'catch(e){}if(document.cookie.indexOf("abm=")>=0){location.reload();}})();</script></body></html>';
-        exit;
+            . self::markSnippet($ip, true)
+            . '<script>(function(){function f(){var a=document.getElementById("abw"),b=document.getElementById("abf");'
+            . 'if(a)a.hidden=true;if(b)b.hidden=false;}var n=0,t=Date.now();try{var v=(sessionStorage.getItem("abr")||"").split("|");'
+            . 'if(v.length===2&&t-(+v[1])<60000)n=+v[0];if(n>2){f();return;}sessionStorage.setItem("abr",(n+1)+"|"+t);}catch(e){}'
+            . 'if(document.cookie.indexOf("abm=")>=0){location.reload();}else{f();}})();</script></body></html>';
     }
 
     // ------------------------------------------------------------------ журнал и синхронизация
@@ -1820,7 +1878,7 @@ final class AbGate
     public static function cleanSettings(array $s)
     {
         $out = array();
-        foreach (array('challenge', 'mark') as $k) {
+        foreach (array('challenge', 'mark', 'pattern_challenge') as $k) {
             if (isset($s[$k])) {
                 $out[$k] = (bool)$s[$k];
             }

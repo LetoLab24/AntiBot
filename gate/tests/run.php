@@ -557,6 +557,32 @@ if ($keys) {
 }
 AbGate::$fetcher = null;
 
+// --- 0.6.0: связка — проверка браузера вместо отказа
+t('0.6: по умолчанию проверка по связкам включена', AbGate::defaults()['pattern_challenge'] === true);
+t('0.6: связка — это не группа и не свои правила', AbGate::isPatternWhy('buy-names') && !AbGate::isPatternWhy('@names')
+    && !AbGate::isPatternWhy('@nets') && !AbGate::isPatternWhy('own') && !AbGate::isPatternWhy('local') && !AbGate::isPatternWhy(''));
+t('0.6: без совпадения — пропуск', AbGate::decide(0, '', false, 'GET', false) === 'pass');
+t('0.6: связка, без метки, GET — проверка браузера', AbGate::decide(1, 'buy-names', false, 'GET', false) === 'challenge');
+t('0.6: связка, с меткой — пропуск', AbGate::decide(1, 'buy-names', true, 'GET', false) === 'pass');
+t('0.6: связка, без метки, POST — отказ', AbGate::decide(1, 'buy-names', false, 'POST', false) === 'deny');
+t('0.6: связка, без метки, AJAX — отказ', AbGate::decide(1, 'buy-names', false, 'GET', true) === 'deny');
+t('0.6: группа общего списка — отказ и с меткой', AbGate::decide(1, '@names', true, 'GET', false) === 'deny'
+    && AbGate::decide(1, '@bans', false, 'GET', false) === 'deny' && AbGate::decide(1, '@nets', true, 'GET', false) === 'deny');
+t('0.6: свои правила и сканер — отказ', AbGate::decide(1, 'own', true, 'GET', false) === 'deny' && AbGate::decide(1, 'local', false, 'GET', false) === 'deny');
+$pcSave = AbGate::$cfg['pattern_challenge'];
+AbGate::$cfg['pattern_challenge'] = false;
+t('0.6: pattern_challenge = false — отказ, как раньше', AbGate::decide(1, 'buy-names', false, 'GET', false) === 'deny'
+    && AbGate::decide(1, 'buy-names', true, 'GET', false) === 'deny');
+AbGate::$cfg['pattern_challenge'] = $pcSave;
+$cs6 = AbGate::cleanSettings(array('pattern_challenge' => 0));
+t('0.6: хаб может выключить проверку по связкам', $cs6['pattern_challenge'] === false);
+$chp = AbGate::challengePage('203.0.113.77');
+t('0.6: страница проверки — метка вписана', strpos($chp, 'data-v="' . AbGate::encode(AbGate::token('203.0.113.77', intdiv(time(), 86400))) . '"') !== false);
+t('0.6: страница проверки — подсказка и контакт', strpos($chp, 'id="abf" hidden') !== false && strpos($chp, 'Разрешите этому сайту сохранять cookie') !== false
+    && strpos($chp, 'support@shop.example') !== false && strpos($chp, '<b>203.0.113.77</b>') !== false);
+t('0.6: страница проверки — адрес экранирован', strpos(AbGate::challengePage('<x>'), '<b>&lt;x&gt;</b>') !== false);
+t('0.6: страница отказа — контакт как раньше', strpos(AbGate::banPage('203.0.113.77'), 'mailto:support@shop.example') !== false);
+
 rmtree($tmp);
 echo ($fails ? "FAILED $fails of $count\n" : "OK $count tests\n");
 exit($fails ? 1 : 0);
