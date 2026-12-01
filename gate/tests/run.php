@@ -583,6 +583,28 @@ t('0.6: страница проверки — подсказка и контак
 t('0.6: страница проверки — адрес экранирован', strpos(AbGate::challengePage('<x>'), '<b>&lt;x&gt;</b>') !== false);
 t('0.6: страница отказа — контакт как раньше', strpos(AbGate::banPage('203.0.113.77'), 'mailto:support@shop.example') !== false);
 
+// --- 0.6.1: метка из другой сети за 10 минут — отметка @hop (наблюдение)
+$hn = 2000000000;
+$ua61 = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+$tA = AbGate::token('203.0.113.77', intdiv($hn, 86400));
+t('0.6.1: по умолчанию наблюдение включено, окно 600 с', AbGate::defaults()['hop'] === true && AbGate::defaults()['hop_window'] === 600);
+t('0.6.1: верная метка — запись, не отметка', AbGate::hopCheck($tA, true, '203.0.113.77', $ua61, $hn) === false
+    && count(glob($tmp . '/data/hop/*')) === 1);
+t('0.6.1: та же метка из другой сети через 5 с — отметка', AbGate::hopCheck($tA, false, '198.51.100.200', $ua61, $hn + 5) === true);
+t('0.6.1: та же метка из той же сети /24 — не отметка', AbGate::hopCheck($tA, false, '203.0.113.200', $ua61, $hn + 5) === false);
+t('0.6.1: через 11 минут — не отметка', AbGate::hopCheck($tA, false, '198.51.100.200', $ua61, $hn + 660) === false);
+t('0.6.1: другое имя браузера с той же меткой — не отметка', AbGate::hopCheck($tA, false, '198.51.100.200', $ua61 . ' X', $hn + 5) === false);
+t('0.6.1: метки, которой не видели, — не отметка', AbGate::hopCheck(AbGate::token('192.0.2.50', intdiv($hn, 86400)), false, '198.51.100.200', $ua61, $hn + 5) === false);
+t('0.6.1: мусор вместо метки — не отметка и без записи', AbGate::hopCheck('x', true, '203.0.113.77', $ua61, $hn) === false
+    && count(glob($tmp . '/data/hop/*')) === 1);
+t('0.6.1: время назад (часы сайта) — не отметка', AbGate::hopCheck($tA, false, '198.51.100.200', $ua61, $hn - 30) === false);
+$cs61 = AbGate::cleanSettings(array('hop' => 0));
+t('0.6.1: хаб может выключить наблюдение', $cs61['hop'] === false);
+touch(glob($tmp . '/data/hop/*')[0], time() - 4000);
+@unlink($tmp . '/data/cleanup.txt');
+AbGate::cleanup(time());
+t('0.6.1: записи старше часа удаляются', count(glob($tmp . '/data/hop/*')) === 0);
+
 rmtree($tmp);
 echo ($fails ? "FAILED $fails of $count\n" : "OK $count tests\n");
 exit($fails ? 1 : 0);

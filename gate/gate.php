@@ -9,7 +9,7 @@ if (!class_exists('AbGate', false)) {
 
 final class AbGate
 {
-    const VERSION = '0.6.0';
+    const VERSION = '0.6.1';
     // Открытый ключ подписи релизов (с 0.4.0). Закрытый — только у авторов AntiBot, не у сервера защиты: обновление
     // приходит с GitHub, а не от сервера, и ставится, только если подпись и хэши файлов сошлись.
     const RELEASE_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7S3++kD6odv9rgjA/lgw\n/Z0rDOqcRxmuy1d7DVwOCnwVT150bDZJTrxCZFxJ2QyVHsGGxcRKhNuAAfzqTSm2\nHnjD0j63M5/YSLIBNuxi192oIWxiOZz1o6RfzqtqMIbcGMBc7CoHrdZT0Xo45QE6\ne6qFLV70MOza3wYebVC3x2PZ2kPDvVkvoysAnX/EjJo3AC0AePpoD6rLgN6zTxRB\nuYT0V4ndyMImn3kFkzfHqx2iF/UyKAhzz2XlSAgi7Ng9QsuxSfv9BJ5gSf7F/6Lt\nvYTy1ClLmhtXVMgdSBSlTnhBmaLBR6bGR3JKVhjU3RKP3z0VV+QLnoHKroiQcvNL\nWcuA2oxWz38bjBEyEG6O7+74mi46r3y5RVGWshxufyvSMhYYz7qXsponeihpLz65\nW07Z12arXr7pKNzWz4Ky1mZD3w0xgVk7yLyI3G7gmoCIzbxDauPx5tS9P1+BrFFz\nVLibqUcpk+XVHFsJELsFAS9y/JPh3ZlkZii9G8ccI/KVAgMBAAE=\n-----END PUBLIC KEY-----\n";
@@ -63,6 +63,9 @@ final class AbGate
             'challenge_pages' => 30,
             // с 0.6.0: связка примет вместо отказа показывает проверку браузера (false — отказ 403, как до 0.6.0)
             'pattern_challenge' => true,
+            // с 0.6.1: метка из другой сети /24 меньше чем через hop_window секунд — отметка @hop (только наблюдение)
+            'hop' => true,
+            'hop_window' => 600,
             'suspect_pages' => 20,
             'rate_hour' => 600,
             'head_hits' => 20,
@@ -144,6 +147,10 @@ final class AbGate
         register_shutdown_function(array('AbGate', 'shutdown'));
 
         self::$exempt = self::isAllowed(self::$ip) || self::isSearchEngine(self::$ip, self::$ua);
+        if (!self::$exempt && self::$cfg['hop'] && in_array(self::$kind, array('page', 'catalog', 'product', 'search'), true)
+            && self::hopCheck(isset($_COOKIE['abm']) ? (string)$_COOKIE['abm'] : '', self::$hasMark, self::$ip, self::$ua, time())) {
+            self::$tags['@hop'] = 1;
+        }
         if (!self::$exempt) {
             $ban = self::banKind(self::$ip, self::$ua);
             $act = self::decide($ban, self::$why, self::$hasMark, self::$method, self::isAjax());
@@ -1154,6 +1161,35 @@ final class AbGate
         return false;
     }
 
+    // Метка из другой сети (с 0.6.1, только наблюдение). Метка — подпись сети /24 и дня, браузер, сменивший сеть,
+    // приносит метку прежней сети. Если ту же метку у того же имени браузера не больше hop_window секунд назад видели
+    // верной в другой сети, — отметка @hop: один браузер ходит через сменяющиеся адреса (пул прокси: адрес меняется
+    // каждые 1–2 страницы). У людей так бывает при смене Wi-Fi и мобильной сети, поэтому это не отказ: сервер защиты
+    // считает такие отметки, решение — после наблюдения. Запись — data/hop/<ключ>: «сеть|время», живёт час.
+    public static function hopCheck($cookie, $valid, $ip, $ua, $now)
+    {
+        if (!preg_match('~^[0-9a-f]{16}$~', (string)$cookie)) {
+            return false;
+        }
+        $dir = self::$cfg['data_dir'] . '/hop';
+        $f = $dir . '/' . substr(sha1($cookie . '|' . $ua), 0, 20);
+        $net = self::netKey($ip);
+        if ($valid) {
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0750, true);
+            }
+            @file_put_contents($f, $net . '|' . (int)$now, LOCK_EX);
+            return false;
+        }
+        $v = @file_get_contents($f);
+        if (!is_string($v) || strpos($v, '|') === false) {
+            return false;
+        }
+        list($wasNet, $t) = explode('|', $v, 2);
+        $age = (int)$now - (int)$t;
+        return $wasNet !== $net && $age >= 0 && $age <= (int)self::$cfg['hop_window'];
+    }
+
     // В страницы сайта — одинаковая для всех строка (её можно кэшировать): метку скрипт берёт отдельным запросом
     // /?abg=t (без кэша). data-r="1" — у этого запроса метки не было, взять заново. На странице проверки браузера
     // (она не кэшируется) метка вписана сразу: data-v.
@@ -1366,6 +1402,11 @@ final class AbGate
         $keep = (int)self::$cfg['log_days'] * 86400;
         foreach ((array)glob(self::$cfg['data_dir'] . '/log/*.log') as $p) {
             if (@filemtime($p) < $now - $keep) {
+                @unlink($p);
+            }
+        }
+        foreach ((array)glob(self::$cfg['data_dir'] . '/hop/*') as $p) {
+            if (@filemtime($p) < $now - 3600) {
                 @unlink($p);
             }
         }
@@ -1878,7 +1919,7 @@ final class AbGate
     public static function cleanSettings(array $s)
     {
         $out = array();
-        foreach (array('challenge', 'mark', 'pattern_challenge') as $k) {
+        foreach (array('challenge', 'mark', 'pattern_challenge', 'hop') as $k) {
             if (isset($s[$k])) {
                 $out[$k] = (bool)$s[$k];
             }
@@ -2202,7 +2243,8 @@ final class AbGate
             'names' => 'Имена браузеров сборщиков', 'seo' => 'SEO-роботы (Ahrefs, Semrush и т. п.)',
             'patterns' => 'Связки примет ботов');
         $tagRu = array('@bans' => 'адреса из общего списка', '@nets' => 'сети из общего списка', '@names' => 'имена из общего списка',
-            '@seo' => 'SEO-роботы', 'own' => 'ваши правила', 'local' => 'сканер (закрыт на месте)');
+            '@seo' => 'SEO-роботы', 'own' => 'ваши правила', 'local' => 'сканер (закрыт на месте)',
+            '@hop' => 'метка из другой сети (наблюдение)');
         $cnt = array('bans' => count($l['ips']), 'nets' => 0, 'names' => 0, 'seo' => 0, 'patterns' => count($l['rules']));
         foreach ($l['nets'] as $n) {
             $cnt[(is_array($n) && isset($n[2]) && $n[2] === 'bans') ? 'bans' : 'nets']++;
