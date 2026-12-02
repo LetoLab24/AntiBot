@@ -396,6 +396,28 @@ class Review(Tmp):
         self.assertIn('подтверждён', act)
         self.assertEqual([r[0] for r in db.execute("SELECT rule FROM ban_log WHERE ip='198.51.100.51'")], ['parser'])
 
+    def test_typing_not_for_program(self):
+        """«Страница работала как в браузере» — не про сканер под именем программы: среди его проб попались скрипт
+        страницы и картинка, а страниц он не открывал. Под браузерным именем то же самое — предложение остаётся."""
+        start = calendar.timegm((2026, 10, 20, 8, 0, 0))
+        L = make_log.line
+        lines = []
+        for ip, ua in (('198.51.100.60', 'Go-http-client/1.1'), ('198.51.100.61', make_log.CHROME)):
+            for j, u in enumerate(('/.env', '/wp-login.php', '/.git/config')):
+                lines.append(L(ip, start + j * 20, 'GET', u, status=404, ua=ua))
+            for k in range(25):
+                lines.append(L(ip, start + 600 + k * 600, 'GET', '/upload/x-%d/' % k, status=403, ua=ua))
+            lines.append(L(ip, start + 700, 'GET', '/wp-admin/admin-ajax.php', status=403, ua=ua))
+            lines.append(L(ip, start + 710, 'GET', '/img/a.png', status=403, ua=ua))
+        lines.append(L('203.0.113.200', start + 26 * 3600, 'GET', '/', ua=make_log.CHROME))
+        db = self.replay(lines, extra='[patterns]\nproduct = ^/product/\n')      # /upload/ — не страницы каталога
+        verdict = {ip: v for ip, v in db.execute('SELECT ip, verdict FROM review_log ORDER BY id')}
+        ev = db.execute("SELECT evidence FROM review_log WHERE ip='198.51.100.60'").fetchone()[0]
+        self.assertIn('страниц каталога 0', ev)
+        self.assertIn('скрипты 1', ev)
+        self.assertEqual(verdict['198.51.100.60'], 'bot')
+        self.assertEqual(verdict['198.51.100.61'], 'typing')
+
     def test_nojs(self):
         """Без скриптов: под именем браузера 20+ страниц без картинок — бан на 3 ч. Не трогаем, если адрес грузил
         картинки за сутки или пришёл из поиска, и если картинок сайта в журнале нет вовсе (CDN)."""

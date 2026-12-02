@@ -30,7 +30,7 @@
 подтверждённые боты, пулы без скриптов); enforce — закрывает всех; report — никого не закрывает и nginx не трогает.
 MAIL_DRY=1 — письма в консоль.
 """
-VERSION = '0.2.2'
+VERSION = '0.2.3'
 
 import calendar, collections, configparser, glob, gzip, html, ipaddress, json, os, pickle, re
 import shlex, smtplib, socket, sqlite3, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
@@ -1886,7 +1886,11 @@ def review_pass(s, store, ver, allow, mailer, enforced_mode):
             verdict = 'shared'
         elif t - since > th('review_hours') * 3600:
             tj = sg + js
-            if tj and (post or st_) and tj >= th('typing_share') * max(pages, 1):
+            # Сканер под именем программы (Go-http-client, curl, python) или без имени перебирает адреса файлов —
+            # среди них попадаются скрипт страницы и картинки. Это не «страница работала как в браузере», если
+            # под браузерным именем за адресом никого не было и подсказок при наборе не запрашивали (0.2.3).
+            prog_only = not others and not sg and ver.r.ua_class(bot_ua or '')[0] in ('bot', 'empty')
+            if tj and (post or st_) and not prog_only and tj >= th('typing_share') * max(pages, 1):
                 verdict = 'typing'
                 ev.append('страница работала как в браузере на %d %% страниц' % min(100, 100 * tj // max(pages, 1)))
             else:
