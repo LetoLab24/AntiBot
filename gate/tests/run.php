@@ -605,6 +605,201 @@ touch(glob($tmp . '/data/hop/*')[0], time() - 4000);
 AbGate::cleanup(time());
 t('0.6.1: записи старше часа удаляются', count(glob($tmp . '/data/hop/*')) === 0);
 
+// --- 0.6.2: своя ошибка привратника не роняет сайт; выключатель; предел файлов; обмен там, где PHP не отдаёт страницу заранее
+AbGate::resetCache();
+t('0.6.2: предел записей по умолчанию 5000', AbGate::defaults()['max_files'] === 5000);
+$g62 = $tmp . '/g62';
+mkdir($g62, 0700, true);
+AbGate::$gateDir = $g62;
+t('0.6.2: без файла off привратник включён', AbGate::isOff() === false);
+$f62 = 0;
+AbGate::$fault = function ($w) use (&$f62) {
+    $f62++;
+    throw new Error('boom-' . $w);
+};
+touch($g62 . '/off');
+$thrown = false;
+try {
+    AbGate::guarded($tmp . '/config.php');
+} catch (Throwable $e) {
+    $thrown = true;
+}
+t('0.6.2: файл off — привратник не запускается совсем', AbGate::isOff() === true && $f62 === 0 && !$thrown);
+unlink($g62 . '/off');
+@unlink($tmp . '/data/fail.log');
+@unlink($tmp . '/data/fail.txt');
+try {
+    AbGate::guarded($tmp . '/config.php');
+} catch (Throwable $e) {
+    $thrown = true;
+}
+$fl = (string)@file_get_contents($tmp . '/data/fail.log');
+t('0.6.2: ошибка при запуске не выходит наружу', !$thrown && $f62 === 1);
+t('0.6.2: ошибка записана в fail.log', strpos($fl, "\trun\tError: boom-run @") !== false);
+$thrown = false;
+try {
+    $ob = AbGate::obInsert('<html><body>x</body></html>', 0);
+    AbGate::shutdown();
+} catch (Throwable $e) {
+    $thrown = true;
+}
+t('0.6.2: после ошибки страница уходит без вставки метки', !$thrown && $ob === '<html><body>x</body></html>');
+AbGate::resetCache();
+$thrown = false;
+try {
+    $ob = AbGate::obInsert('<html><body>y</body></html>', 0);
+} catch (Throwable $e) {
+    $thrown = true;
+}
+t('0.6.2: ошибка при вставке метки — страница без изменений', !$thrown && $ob === '<html><body>y</body></html>'
+    && strpos((string)file_get_contents($tmp . '/data/fail.log'), "\tmark\t") !== false);
+AbGate::$fault = null;
+AbGate::resetCache();
+$n62 = 2000000000;
+@unlink($tmp . '/data/fail.log');
+@unlink($tmp . '/data/fail.txt');
+for ($i = 0; $i < 4; $i++) {
+    AbGate::failed('run', new Error('e' . $i), $n62 + $i);
+}
+t('0.6.2: четыре ошибки за минуту — предохранитель не сработал', AbGate::tripped($n62 + 5) === false);
+AbGate::failed('run', new Error('e4'), $n62 + 5);
+t('0.6.2: пятая ошибка за минуту — привратник молчит', AbGate::tripped($n62 + 6) === true && AbGate::tripped($n62 + 604) === true);
+t('0.6.2: через 10 минут привратник пробует снова', AbGate::tripped($n62 + 606) === false);
+$fi62 = AbGate::failInfo($n62 + 10);
+t('0.6.2: сводка своих ошибок за час', $fi62['n'] === 5 && strpos($fi62['last'], 'run: Error: e4 @') === 0 && $fi62['off_until'] === $n62 + 605);
+t('0.6.2: через час ошибки в сводку не входят', AbGate::failInfo($n62 + 4000)['n'] === 0);
+@unlink($tmp . '/data/fail.txt');
+for ($i = 0; $i < 8; $i++) {
+    AbGate::failed('run', new Error('slow'), $n62 + 1000 + $i * 61);
+}
+t('0.6.2: редкие ошибки (реже раза в минуту) предохранитель не трогают', AbGate::tripped($n62 + 1000 + 7 * 61 + 1) === false);
+AbGate::resetCache();
+@unlink($tmp . '/data/fail.txt');
+@unlink($tmp . '/data/fail.log');
+@unlink($tmp . '/data/fail-read.txt');
+
+// испорченные файлы данных
+file_put_contents($tmp . '/data/broken.php', '<?php return array(');
+$thrown = false;
+try {
+    $rb = AbGate::readPhp($tmp . '/data/broken.php');
+} catch (Throwable $e) {
+    $thrown = true;
+}
+t('0.6.2: оборванный файл данных читается как отсутствующий', !$thrown && $rb === null);
+t('0.6.2: об испорченном файле — строка в fail.log, предохранитель не трогается',
+    strpos((string)@file_get_contents($tmp . '/data/fail.log'), "\tread broken.php\tParseError") !== false
+    && !is_file($tmp . '/data/fail.txt'));
+AbGate::readPhp($tmp . '/data/broken.php');
+t('0.6.2: повторное чтение за минуту журнал не раздувает', substr_count((string)file_get_contents($tmp . '/data/fail.log'), "\n") === 1);
+$keep62 = (string)@file_get_contents($tmp . '/data/list.php');
+AbGate::state(array('ver' => 'v-test'));
+file_put_contents($tmp . '/data/list.php', '<?php return array(\'ips\' => ');
+if (function_exists('opcache_invalidate')) {
+    @opcache_invalidate($tmp . '/data/list.php', true);
+}
+AbGate::resetCache();
+$thrown = false;
+try {
+    $l62 = AbGate::lists();
+    $bk62 = AbGate::banKind('203.0.113.10', 'Mozilla/5.0');
+} catch (Throwable $e) {
+    $thrown = true;
+}
+$st62 = AbGate::state();
+t('0.6.2: испорченный список — привратник работает без него', !$thrown && $l62['ips'] === array() && $bk62 === 0);
+t('0.6.2: испорченный список — версия сброшена, сервер пришлёт список целиком', $st62['ver'] === '');
+if ($keep62 !== '') {
+    file_put_contents($tmp . '/data/list.php', $keep62);
+} else {
+    @unlink($tmp . '/data/list.php');
+}
+AbGate::resetCache();
+@unlink($tmp . '/data/fail.log');
+@unlink($tmp . '/data/fail-read.txt');
+
+// предел числа записей «на адрес»
+foreach ((array)glob($tmp . '/data/hop/*') as $x) {
+    unlink($x);
+}
+@mkdir($tmp . '/data/hop', 0700, true);
+AbGate::$cfg['max_files'] = 100;
+$ua62 = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+$tk62 = AbGate::token('203.0.113.77', intdiv($n62, 86400));
+AbGate::hopCheck($tk62, true, '203.0.113.77', $ua62, $n62);
+$base62 = AbGate::fileGuard();
+for ($i = 0; $i < 100; $i++) {
+    file_put_contents($tmp . '/data/hop/x' . $i, '0|0');
+}
+t('0.6.2: записей больше предела — флажок full', $base62 >= 1 && AbGate::fileGuard() === $base62 + 100 && AbGate::isFull() && is_file($tmp . '/data/full'));
+AbGate::hopCheck(AbGate::token('192.0.2.60', intdiv($n62, 86400)), true, '192.0.2.60', $ua62, $n62);
+t('0.6.2: при пределе новая запись о метке не заводится', count(glob($tmp . '/data/hop/*')) === 101);
+AbGate::hopCheck($tk62, true, '203.0.113.77', $ua62, $n62 + 9);
+t('0.6.2: при пределе прежние записи обновляются', count(glob($tmp . '/data/hop/*')) === 101
+    && AbGate::hopCheck($tk62, false, '198.51.100.200', $ua62, $n62 + 12) === true);
+t('0.6.2: при пределе новый счётчик не заводится', AbGate::bumpHour('ch', '192.0.2.61') === 0);
+for ($i = 0; $i < 100; $i++) {
+    unlink($tmp . '/data/hop/x' . $i);
+}
+t('0.6.2: записей стало меньше — флажок снят', AbGate::fileGuard() === $base62 && !AbGate::isFull() && !is_file($tmp . '/data/full'));
+t('0.6.2: счётчик снова считает', AbGate::bumpHour('ch', '192.0.2.61') === 1 && AbGate::bumpHour('ch', '192.0.2.61') === 2);
+AbGate::$cfg['max_files'] = 5000;
+
+// уборка: проверка роботов старше недели, старые отметки предохранителя
+@mkdir($tmp . '/data/dns', 0700, true);
+file_put_contents($tmp . '/data/dns/old.txt', 'no|1');
+file_put_contents($tmp . '/data/dns/new.txt', 'ok|' . time());
+touch($tmp . '/data/dns/old.txt', time() - 8 * 86400);
+file_put_contents($tmp . '/data/fail.txt', '1|1|0');
+touch($tmp . '/data/fail.txt', time() - 4000);
+@unlink($tmp . '/data/cleanup.txt');
+AbGate::cleanup(time());
+t('0.6.2: проверка роботов старше недели удаляется, свежая остаётся', !is_file($tmp . '/data/dns/old.txt') && is_file($tmp . '/data/dns/new.txt'));
+t('0.6.2: старая отметка предохранителя удаляется', !is_file($tmp . '/data/fail.txt'));
+
+// обмен: без fastcgi_finish_request (как Apache mod_php) версию на GitHub в запросе посетителя не проверяем
+$net62 = 0;
+AbGate::$fetcher = function ($url) use (&$net62) {
+    $net62++;
+    return null;
+};
+@unlink($tmp . '/data/update.php');
+@unlink($tmp . '/data/sync.lock');
+AbGate::$cfg['hub_timeout'] = 3;
+AbGate::maybeSync(false);
+t('0.6.2: PHP не отдаёт страницу заранее — GitHub в запросе посетителя не опрашивается', AbGate::canFinish() === false && $net62 === 0);
+t('0.6.2: время ожидания сервера защиты после обмена прежнее', AbGate::$cfg['hub_timeout'] === 3);
+AbGate::maybeSync(true);
+t('0.6.2: из cron (php sync.php) версия проверяется', $net62 === 2);
+AbGate::$fetcher = null;
+
+// оборванный config.php: страница сайта открывается, запись — в data рядом с gate.php, не чаще строки в минуту
+mkdir($g62 . '/data', 0700, true);
+file_put_contents($tmp . '/bad-config.php', '<?php return array(');
+$cfg62 = AbGate::$cfg;
+AbGate::$cfg = array();
+$thrown = false;
+try {
+    AbGate::guarded($tmp . '/bad-config.php');
+    AbGate::guarded($tmp . '/bad-config.php');
+} catch (Throwable $e) {
+    $thrown = true;
+}
+$bl62 = (string)@file_get_contents($g62 . '/data/fail.log');
+t('0.6.2: оборванный config.php — ошибка не выходит наружу', !$thrown);
+t('0.6.2: оборванный config.php — одна строка в минуту в data рядом с gate.php', substr_count($bl62, "\n") === 1
+    && strpos($bl62, "\trun\tParseError") !== false && !is_file($g62 . '/data/fail.txt'));
+AbGate::$cfg = $cfg62;
+file_put_contents($tmp . '/data/fail.log', str_repeat('x', 262200) . "\n");
+AbGate::failed('run', new Error('after-big'), $n62 + 9000);
+clearstatcache();
+t('0.6.2: fail.log не растёт больше 256 КБ', filesize($tmp . '/data/fail.log') < 1000);
+@unlink($tmp . '/data/fail.log');
+@unlink($tmp . '/data/fail.txt');
+AbGate::resetCache();
+AbGate::$gateDir = null;
+@unlink($tmp . '/data/update.php');
+
 rmtree($tmp);
 echo ($fails ? "FAILED $fails of $count\n" : "OK $count tests\n");
 exit($fails ? 1 : 0);

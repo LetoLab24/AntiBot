@@ -9,7 +9,7 @@ if (!class_exists('AbGate', false)) {
 
 final class AbGate
 {
-    const VERSION = '0.6.1';
+    const VERSION = '0.6.2';
     // Открытый ключ подписи релизов (с 0.4.0). Закрытый — только у авторов AntiBot, не у сервера защиты: обновление
     // приходит с GitHub, а не от сервера, и ставится, только если подпись и хэши файлов сошлись.
     const RELEASE_PUB = "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7S3++kD6odv9rgjA/lgw\n/Z0rDOqcRxmuy1d7DVwOCnwVT150bDZJTrxCZFxJ2QyVHsGGxcRKhNuAAfzqTSm2\nHnjD0j63M5/YSLIBNuxi192oIWxiOZz1o6RfzqtqMIbcGMBc7CoHrdZT0Xo45QE6\ne6qFLV70MOza3wYebVC3x2PZ2kPDvVkvoysAnX/EjJo3AC0AePpoD6rLgN6zTxRB\nuYT0V4ndyMImn3kFkzfHqx2iF/UyKAhzz2XlSAgi7Ng9QsuxSfv9BJ5gSf7F/6Lt\nvYTy1ClLmhtXVMgdSBSlTnhBmaLBR6bGR3JKVhjU3RKP3z0VV+QLnoHKroiQcvNL\nWcuA2oxWz38bjBEyEG6O7+74mi46r3y5RVGWshxufyvSMhYYz7qXsponeihpLz65\nW07Z12arXr7pKNzWz4Ky1mZD3w0xgVk7yLyI3G7gmoCIzbxDauPx5tS9P1+BrFFz\nVLibqUcpk+XVHFsJELsFAS9y/JPh3ZlkZii9G8ccI/KVAgMBAAE=\n-----END PUBLIC KEY-----\n";
@@ -40,6 +40,10 @@ final class AbGate
     private static $mine = null;
     private static $postError = '';
     private static $obDone = false;
+    private static $broken = false;
+    private static $full = null;
+    private static $files = null;
+    public static $fault = null;    // тесты: function ($where) — бросить ошибку в названном месте
 
     public static function defaults()
     {
@@ -74,6 +78,8 @@ final class AbGate
             'local_scan_hours' => 720,
             'max_new_bans' => 10000,
             'log_days' => 14,
+            // с 0.6.2: записей «на адрес» (счётчики, метки, проверка роботов) не больше max_files; сверх — новые не заводим
+            'max_files' => 5000,
             'paths' => array(),
             // что брать из общего списка: on — закрывать, watch — только отмечать, off — не брать
             'shared' => array('bans' => 'on', 'nets' => 'on', 'names' => 'on', 'seo' => 'on', 'patterns' => 'on'),
@@ -120,8 +126,117 @@ final class AbGate
         if (PHP_SAPI === 'cli' || PHP_SAPI === 'phpdbg') {
             return;
         }
-        if (!self::load($cfgFile)) {
-            return;
+        self::guarded($cfgFile);
+    }
+
+    // С 0.6.2: своя ошибка привратника не должна стать ошибкой сайта. Любая ошибка здесь — запрос идёт дальше без
+    // проверки, запись в data/fail.log и в отчёт серверу защиты. Файл off рядом с gate.php выключает привратник совсем.
+    public static function guarded($cfgFile)
+    {
+        try {
+            if (self::isOff() || !self::load($cfgFile) || self::tripped(time())) {
+                return;
+            }
+            self::serve();
+        } catch (\Throwable $e) {
+            // настройки не прочитались (оборванный config.php): папка data неизвестна — пишем в data рядом с gate.php,
+            // не чаще строки в минуту; предохранитель здесь ни при чём — привратник и так не запустился
+            self::failed('run', $e, null, !self::$cfg);
+        }
+    }
+
+    public static function isOff()
+    {
+        return is_file(self::gateDir() . '/off');
+    }
+
+    // Предохранитель: пять своих ошибок за минуту — привратник молчит 10 минут, потом пробует снова
+    public static function tripped($now)
+    {
+        $f = self::$cfg['data_dir'] . '/fail.txt';
+        if (!is_file($f)) {
+            return false;
+        }
+        $p = array_pad(explode('|', (string)@file_get_contents($f)), 3, '0');
+        return (int)$p[2] > (int)$now;
+    }
+
+    public static function failed($where, $e, $now = null, $soft = false)
+    {
+        if (!$soft) {
+            self::$broken = true;
+        }
+        try {
+            $now = $now === null ? time() : (int)$now;
+            $dir = isset(self::$cfg['data_dir']) ? (string)self::$cfg['data_dir'] : self::gateDir() . '/data';
+            if ($dir === '' || !is_dir($dir)) {
+                return;
+            }
+            $lf = $dir . '/fail.log';
+            clearstatcache(true, $lf);
+            $flags = (is_file($lf) && @filesize($lf) > 262144) ? LOCK_EX : (FILE_APPEND | LOCK_EX);
+            if ($soft) {
+                // испорченный файл данных: привратник работает без него; в журнал — не чаще строки в минуту
+                $m = $dir . '/fail-read.txt';
+                if (is_file($m) && @filemtime($m) > $now - 60) {
+                    return;
+                }
+                @file_put_contents($m, (string)$now);
+            }
+            $msg = self::clean(get_class($e) . ': ' . $e->getMessage(), 300) . ' @' . basename($e->getFile()) . ':' . $e->getLine();
+            @file_put_contents($lf, $now . "\t" . self::clean($where, 40) . "\t" . $msg . "\n", $flags);
+            if ($soft) {
+                return;
+            }
+            $p = array_pad(explode('|', (string)@file_get_contents($dir . '/fail.txt')), 3, '0');
+            $from = (int)$p[0];
+            $n = (int)$p[1];
+            if ($now - $from >= 60 || $now < $from) {
+                $from = $now;
+                $n = 0;
+            }
+            $n++;
+            @file_put_contents($dir . '/fail.txt', $from . '|' . $n . '|' . ($n >= 5 ? $now + 600 : 0), LOCK_EX);
+        } catch (\Throwable $x) {
+        }
+    }
+
+    // Свои ошибки за последний час — для страницы состояния и сервера защиты
+    public static function failInfo($now)
+    {
+        $out = array('n' => 0, 'last' => '', 'ts' => 0, 'off_until' => 0);
+        $dir = self::$cfg['data_dir'];
+        if (is_file($dir . '/fail.txt')) {
+            $p = array_pad(explode('|', (string)@file_get_contents($dir . '/fail.txt')), 3, '0');
+            $out['off_until'] = (int)$p[2] > $now ? (int)$p[2] : 0;
+        }
+        $f = $dir . '/fail.log';
+        if (!is_file($f)) {
+            return $out;
+        }
+        $size = (int)@filesize($f);
+        $raw = (string)@file_get_contents($f, false, null, max(0, $size - 65536));
+        foreach (explode("\n", $raw) as $l) {
+            $c = explode("\t", $l, 3);
+            if (count($c) === 3 && (int)$c[0] >= $now - 3600 && (int)$c[0] <= $now + 60) {
+                $out['n']++;
+                $out['last'] = $c[1] . ': ' . $c[2];
+                $out['ts'] = (int)$c[0];
+            }
+        }
+        return $out;
+    }
+
+    // Умеет ли PHP отдать страницу посетителю до обмена с сервером защиты (PHP-FPM, LiteSpeed)
+    public static function canFinish()
+    {
+        return function_exists('fastcgi_finish_request') || function_exists('litespeed_finish_request');
+    }
+
+    private static function serve()
+    {
+        if (self::$fault !== null) {
+            call_user_func(self::$fault, 'run');
         }
         self::$started = microtime(true);
         self::$uri = isset($_SERVER['REQUEST_URI']) ? (string)$_SERVER['REQUEST_URI'] : '/';
@@ -523,6 +638,9 @@ final class AbGate
                 }
             }
         }
+        if ($c === false && self::isFull()) {
+            return $st === 'ok';
+        }
         @mkdir(dirname($f), 0750, true);
         @file_put_contents($f, $st . '|' . time(), LOCK_EX);
         return $st === 'ok';
@@ -549,14 +667,28 @@ final class AbGate
         if (!is_file($file)) {
             return null;
         }
-        $v = @include $file;
+        try {
+            $v = @include $file;
+        } catch (\Throwable $e) {
+            // файл испорчен (оборванная запись, опечатка в my-rules.php): считаем, что его нет
+            self::failed('read ' . basename($file), $e, null, true);
+            return null;
+        }
         return is_array($v) ? $v : null;
     }
 
     public static function lists()
     {
         if (self::$list === null) {
-            $l = self::readPhp(self::$cfg['data_dir'] . '/list.php');
+            $lf = self::$cfg['data_dir'] . '/list.php';
+            $l = self::readPhp($lf);
+            if ($l === null && is_file($lf)) {
+                // список испорчен: сбросить его версию — при следующем обмене сервер защиты пришлёт список целиком
+                $st = self::state();
+                if (!isset($st['ver']) || $st['ver'] !== '') {
+                    self::state(array('ver' => ''));
+                }
+            }
             $loc = self::readPhp(self::$cfg['data_dir'] . '/local.php');
             self::$list = array(
                 'ips' => isset($l['ips']) ? (array)$l['ips'] : array(),
@@ -585,6 +717,9 @@ final class AbGate
     {
         self::$list = null;
         self::$mine = null;
+        self::$full = null;
+        self::$files = null;
+        self::$broken = false;
     }
 
     // Выбор сайта для группы общего списка: on, watch (только отметить в журнале и сводке) или off.
@@ -1056,6 +1191,9 @@ final class AbGate
             @mkdir($dir, 0750, true);
         }
         $f = $dir . '/' . $what . '-' . sha1($ip) . '.txt';
+        if (!is_file($f) && self::isFull()) {
+            return 0;
+        }
         $h = @fopen($f, 'c+');
         if (!$h) {
             return 0;
@@ -1108,7 +1246,10 @@ final class AbGate
     public static function writePhp($file, array $data)
     {
         $tmp = $file . '.tmp' . getmypid();
-        if (@file_put_contents($tmp, '<?php return ' . var_export($data, true) . ";\n", LOCK_EX) === false) {
+        $body = '<?php return ' . var_export($data, true) . ";\n";
+        if (@file_put_contents($tmp, $body, LOCK_EX) !== strlen($body)) {
+            // диск полон или квота: оборванный файл на место рабочего не ставим
+            @unlink($tmp);
             return false;
         }
         $ok = @rename($tmp, $file);
@@ -1175,6 +1316,9 @@ final class AbGate
         $f = $dir . '/' . substr(sha1($cookie . '|' . $ua), 0, 20);
         $net = self::netKey($ip);
         if ($valid) {
+            if (!is_file($f) && self::isFull()) {
+                return false;
+            }
             if (!is_dir($dir)) {
                 @mkdir($dir, 0750, true);
             }
@@ -1243,15 +1387,23 @@ final class AbGate
     // где первым встретился </body>. Сжатый вывод (gzip внутри PHP) не трогаем.
     public static function obInsert($buf, $phase)
     {
-        if (self::$obDone || $buf === '') {
+        if (self::$obDone || self::$broken || $buf === '') {
             return $buf;
         }
         if (substr($buf, 0, 2) === "\x1f\x8b") {
             self::$obDone = true;
             return $buf;
         }
-        $code = http_response_code();
-        $out = self::insertMark($buf, headers_list(), $code === false ? 200 : (int)$code);
+        try {
+            if (self::$fault !== null) {
+                call_user_func(self::$fault, 'mark');
+            }
+            $code = http_response_code();
+            $out = self::insertMark($buf, headers_list(), $code === false ? 200 : (int)$code);
+        } catch (\Throwable $e) {
+            self::failed('mark', $e);
+            return $buf;
+        }
         if ($out !== $buf) {
             self::$obDone = true;
         }
@@ -1310,8 +1462,45 @@ final class AbGate
 
     public static function shutdown()
     {
-        self::writeLog();
-        self::maybeSync(false);
+        try {
+            if (self::$fault !== null) {
+                call_user_func(self::$fault, 'shutdown');
+            }
+            self::writeLog();
+            self::maybeSync(false);
+        } catch (\Throwable $e) {
+            self::failed('shutdown', $e);
+        }
+    }
+
+    public static function isFull()
+    {
+        if (self::$full === null) {
+            self::$full = is_file(self::$cfg['data_dir'] . '/full');
+        }
+        return self::$full;
+    }
+
+    // Раз в минуту: сколько записей «на адрес» лежит в data. Больше max_files — флажок data/full, новые не заводятся,
+    // пока старые не уйдут по сроку (счётчики и метки — час, проверка роботов — неделя).
+    public static function fileGuard()
+    {
+        $d = self::$cfg['data_dir'];
+        $n = 0;
+        foreach (array($d . '/hop', $d . '/cnt/' . date('YmdH'), $d . '/dns') as $p) {
+            if (is_dir($p)) {
+                $n += max(0, count((array)@scandir($p)) - 2);
+            }
+        }
+        self::$files = $n;
+        $full = $n > max(100, (int)self::$cfg['max_files']);
+        if ($full && !is_file($d . '/full')) {
+            @file_put_contents($d . '/full', (string)time());
+        } elseif (!$full && is_file($d . '/full')) {
+            @unlink($d . '/full');
+        }
+        self::$full = $full;
+        return $n;
     }
 
     public static function clean($s, $max)
@@ -1377,16 +1566,31 @@ final class AbGate
         } elseif (!$force && function_exists('litespeed_finish_request')) {
             @litespeed_finish_request();
         }
+        // с 0.6.2: там, где PHP не умеет отдать страницу до обмена (Apache mod_php, CGI), посетитель ждёт обмен —
+        // поэтому ответ сервера защиты ждём не дольше 2 с, а новую версию на GitHub здесь не проверяем
+        // (она проверяется при открытии страницы состояния и командой php sync.php)
+        $bg = $force || self::canFinish();
+        $t0 = self::$cfg['hub_timeout'];
+        if (!$bg) {
+            self::$cfg['hub_timeout'] = min(2, max(1, (int)$t0));
+        }
         $res = false;
         try {
             self::cleanup($now);
+            self::fileGuard();
             if (self::$cfg['hub_url'] !== '') {
                 $res = self::sync($now);
             }
-            self::checkUpdate($now, false);
+            if ($bg) {
+                self::checkUpdate($now, false);
+            }
         } catch (\Throwable $e) {
-            self::state(array('error' => 'sync: ' . $e->getMessage()));
+            try {
+                self::state(array('error' => 'sync: ' . substr($e->getMessage(), 0, 200)));
+            } catch (\Throwable $x) {
+            }
         }
+        self::$cfg['hub_timeout'] = $t0;
         flock($h, LOCK_UN);
         fclose($h);
         return $res;
@@ -1409,6 +1613,21 @@ final class AbGate
             if (@filemtime($p) < $now - 3600) {
                 @unlink($p);
             }
+        }
+        foreach ((array)glob(self::$cfg['data_dir'] . '/dns/*') as $p) {
+            if (@filemtime($p) < $now - 7 * 86400) {
+                @unlink($p);
+            }
+        }
+        foreach (array('fail.txt', 'fail-read.txt') as $n) {
+            $p = self::$cfg['data_dir'] . '/' . $n;
+            if (is_file($p) && @filemtime($p) < $now - 3600) {
+                @unlink($p);
+            }
+        }
+        $p = self::$cfg['data_dir'] . '/fail.log';
+        if (is_file($p) && (@filesize($p) > 262144 || @filemtime($p) < $now - $keep)) {
+            @unlink($p);
         }
         $cur = date('YmdH', $now);
         $prev = date('YmdH', $now - 3600);
@@ -1703,6 +1922,14 @@ final class AbGate
         $agg = self::aggregate($now);
         $st = self::state();
         $m = self::mine();
+        $fi = self::failInfo($now);
+        $agg['stats']['sapi'] = PHP_SAPI;
+        $agg['stats']['bg'] = self::canFinish() ? 1 : 0;
+        $agg['stats']['files'] = self::$files === null ? self::fileGuard() : self::$files;
+        $agg['stats']['fails'] = $fi['n'];
+        if ($fi['n']) {
+            $st['error'] = 'gate: ' . substr($fi['last'], 0, 300) . ' (за час: ' . $fi['n'] . ')';
+        }
         $body = json_encode(array(
             'gate' => self::VERSION, 'php' => PHP_VERSION, 'engine' => self::$cfg['engine'],
             'list_ver' => isset($st['ver']) ? $st['ver'] : '', 'list_issued' => isset($st['issued']) ? $st['issued'] : 0,
@@ -2222,6 +2449,12 @@ final class AbGate
                 $msg = $e === '' ? 'Прежняя версия возвращена.' : 'Не вернулось: ' . $e;
             }
         }
+        if (!self::canFinish()) {
+            try {
+                self::checkUpdate(time(), false);
+            } catch (\Throwable $e) {
+            }
+        }
         echo self::statusHtml(time(), $msg);
         exit;
     }
@@ -2311,6 +2544,16 @@ final class AbGate
         $o .= '<h2 style="font-size:17px">Связь с сервером защиты</h2><p>Последний обмен: ' . $h($when(isset($st['hub_ok']) ? $st['hub_ok'] : 0))
             . '. Список от: ' . $h($when(isset($st['issued']) ? $st['issued'] : 0)) . '.'
             . (!empty($st['error']) ? ' <b style="color:#b00">Ошибка: ' . $h($st['error']) . '</b>' : ' Ошибок нет.') . '</p>';
+        $fi = self::failInfo($now);
+        $o .= '<h2 style="font-size:17px">Работа привратника</h2><p>PHP ' . $h(PHP_VERSION) . ' (' . $h(PHP_SAPI) . '). Обмен с сервером защиты: '
+            . (self::canFinish() ? 'после ответа посетителю' : 'в запросе посетителя, раз в минуту, не дольше 2 с')
+            . '. Записей «на адрес»: ' . $h(self::fileGuard()) . ' из ' . $h(max(100, (int)self::$cfg['max_files']))
+            . (self::isFull() ? ' — <b style="color:#b00">предел, новые не заводятся</b>' : '') . '. '
+            . ($fi['n'] ? '<b style="color:#b00">Своих ошибок за час: ' . $h($fi['n']) . '. Последняя: ' . $h($fi['last']) . '</b>'
+                : 'Своих ошибок за час нет.')
+            . ($fi['off_until'] ? ' <b style="color:#b00">Предохранитель: привратник молчит до ' . $h(date('H:i', $fi['off_until'])) . '.</b>' : '')
+            . '</p><p style="color:#666;font-size:13px">Выключить привратник совсем: положите пустой файл <b>off</b> в папку привратника '
+            . '(рядом с gate.php). Включить — удалите его. При своей ошибке привратник пропускает запрос, сайт работает.</p>';
         $rows = array();
         foreach (self::GROUPS as $g) {
             $rows[] = array($grpRu[$g], $modeRu[self::mode($g)], $cnt[$g]);
