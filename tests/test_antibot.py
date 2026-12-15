@@ -542,6 +542,29 @@ class Bans(Tmp):
         u = ab.do_ban(s, st, '203.0.113.11', 'scan', {})
         self.assertEqual(u - ab.CLOCK.fixed, 720 * 3600)           # за адресом были люди — не 10 лет
 
+    def test_scan_home(self):
+        p = write_conf(self.d)
+        nets = os.path.join(self.d, 'home.txt')
+        with open(nets, 'w', encoding='utf-8') as f:
+            f.write('# home\n203.0.113.0/25\n')
+        s = ab.Settings(p)
+        for sec, k, v in (('paths', 'home_nets', nets), ('ban_hours', 'scan_home', '72 720')):
+            if not s.site.has_section(sec):
+                s.site.add_section(sec)
+            s.site.set(sec, k, v)
+        st = ab.Store(s.state_dir)
+        t = calendar.timegm((2026, 10, 20, 8, 0, 0))
+        ab.CLOCK.fixed = t
+        hours = lambda ip, rule: (ab.do_ban(s, st, ip, rule, {}) - ab.CLOCK.fixed) / 3600
+        self.assertEqual(hours('203.0.113.30', 'scan'), 72)
+        self.assertEqual(hours('203.0.113.200', 'scan'), 720)        # не домашняя сеть
+        self.assertEqual(hours('203.0.113.31', 'confirmed'), 168)    # не сканер
+        ab.CLOCK.fixed = t + 5 * 86400
+        self.assertEqual(hours('203.0.113.30', 'scan'), 720)         # повтор — 30 суток, не 10 лет
+        self.assertEqual(hours('203.0.113.200', 'scan'), 87600)
+        s.site.set('paths', 'home_nets', nets + '.none')
+        self.assertEqual(hours('203.0.113.32', 'scan'), 720)         # файла нет — обычный срок
+
     def test_nginx_lists(self):
         s = ab.Settings(write_conf(self.d))
         os.makedirs(s.nginx_dir)

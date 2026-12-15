@@ -30,7 +30,7 @@
 подтверждённые боты, пулы без скриптов); enforce — закрывает всех; report — никого не закрывает и nginx не трогает.
 MAIL_DRY=1 — письма в консоль.
 """
-VERSION = '0.2.3'
+VERSION = '0.2.4'
 
 import calendar, collections, configparser, glob, gzip, html, ipaddress, json, os, pickle, re
 import shlex, smtplib, socket, sqlite3, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
@@ -253,6 +253,21 @@ class Settings:
     def ban_hours(self, rule):
         v = self.get('ban_hours', rule) or self.rules.get('ban_hours', rule, fallback='24')
         return [float(x) for x in v.split()]
+
+    def home_net(self, ip):
+        """Адрес из сетей домашних подключений ([paths] home_nets — файл, сеть в строке): он часто переходит к другому
+        человеку, поэтому сканеру оттуда — [ban_hours] scan_home: часов первый бан и (второе число) повтор. Не задано или нет
+        файла — обычные сроки."""
+        path = self.get('paths', 'home_nets')
+        if not path or not self.get('ban_hours', 'scan_home'):
+            return False
+        try:
+            a = ipaddress.ip_address(ip)
+            with open(path, encoding='utf-8') as f:
+                nets = (ipaddress.ip_network(x.strip()) for x in f if x.strip() and x[0] != '#')
+                return any(a.version == n.version and a in n for n in nets)
+        except (OSError, ValueError):
+            return False
 
     def policy(self, key):
         v = self.site.get('site', key, fallback=None)
@@ -1806,8 +1821,11 @@ def do_ban(s, store, ip, rule, detail, hours=None, paused=False, enforced_mode=N
             people = store.q("SELECT 1 FROM review_log WHERE ip=? AND verdict IN ('shared', 'typing', 'human') LIMIT 1",
                              (ip,)).fetchone()
             again = store.q('SELECT 1 FROM ban_log WHERE ip=? AND rule=? AND ts>? LIMIT 1', (ip, rule, freed)).fetchone()
+            home = s.ban_hours('scan_home') if s.home_net(ip) else None
             if again and not people:
-                hours = s.ban_hours('scan_repeat')[0]
+                hours = home[1] if home and len(home) > 1 else s.ban_hours('scan_repeat')[0]
+            elif home and (not prev or shared):
+                hours = home[0]
     enforced = s.mode() != 'report' and (enforced_mode or rule in always or rule == 'manual') and not paused
     until = t + int(hours * 3600)
     store.q('INSERT INTO ban_log(ip, rule, ts, until, enforced, detail) VALUES(?,?,?,?,?,?)',
